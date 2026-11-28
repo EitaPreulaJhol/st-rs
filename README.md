@@ -19,6 +19,9 @@ patches):
 * [Styled and coloured underlines](#underline-styles) (curly, double, dotted,
   dashed)
 * [Native box drawing](#box-drawing) without gaps between cells
+* [Images with the kitty graphics protocol](#images-kitty-graphics-protocol):
+  RGB/RGBA/PNG/indexed images, placements, z-index layering, animation and
+  Unicode placeholders
 * [Synchronized output and terminal queries](#synchronized-output-and-queries)
   (mode 2026, DECRQM, DA2, XTVERSION, XTGETTCAP)
 * [Runtime font zoom and per-style fonts](#fonts-and-runtime-zoom)
@@ -346,6 +349,52 @@ Other sequences with a `>`, `=` or `<` prefix (xterm's modifyOtherKeys,
 the kitty keyboard protocol) are ignored instead of being misread as SGR or
 cursor commands.
 
+### Images (kitty graphics protocol)
+
+Programs can display images with the
+[kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+(`ESC _ G <keys> ; <payload> ESC \`), so tools such as `kitten icat`,
+`timg`, `chafa`, `viu`, `yazi`, `ranger` and image.nvim show pictures
+inline. Everything in the protocol is supported:
+
+* Transmission of 24-bit RGB, 32-bit RGBA, PNG (`f=100`) and indexed colour
+  data (`f=8`, `f=16`, drawn with the current palette and redrawn when it
+  changes), optionally zlib-compressed (`o=z`), sent directly in one or more
+  chunks (`m=1`), or read from a file (`t=f`), a temporary file (`t=t`) or a
+  POSIX shared memory object (`t=s`), with `S`/`O` size and offset. Files
+  must be regular files outside `/proc`, `/sys` and `/dev`; every failure
+  to read one gets the same `EBADF` reply. Temporary files are deleted only
+  when they are in `/tmp`, `/dev/shm` or `$TMPDIR` and their path contains
+  `tty-graphics-protocol`.
+* Image ids (`i`), image numbers (`I`, answered with a fresh id), placement
+  ids (`p`), quiet modes (`q=1`, `q=2`), queries (`a=q`) and feature queries
+  (`a=q,e=<action>`). Replies use kitty's format and error codes.
+* Placements (`a=T`, `a=p`) at the cursor with a source rectangle (`x`, `y`,
+  `w`, `h`), a pixel offset in the cell (`X`, `Y`), a size in cells (`c`,
+  `r`; with only one of them the other keeps the aspect ratio, with both the
+  image is letterboxed), the cursor moved past the image unless `C=1`,
+  relative placements (`P`, `Q`, `H`, `V`, with `ECYCLE`, `ETOODEEP` and
+  `ENOPARENT` checks) and z-index layering: negative z-indices are drawn
+  under the text and below `INT32_MIN/2` under non-default cell backgrounds.
+* Every kind of deletion (`a=d` with `d=a/i/n/c/p/q/r/x/y/z/f` and their
+  uppercase forms that also free the data).
+* Animation: frames (`a=f`, composed onto a base frame or a background
+  colour, blended or replacing, editing existing frames), playback control
+  (`a=a`: stop, loading and looping modes, loop counts, gaps, current frame)
+  and frame composition (`a=c`).
+* Unicode placeholders (`U=1` and `U+10EEEE` with row/column diacritics,
+  including the inference of omitted diacritics), which work inside tmux
+  and other programs that only pass text through.
+
+Images scroll with the text into the scrollback, are clipped by scroll
+regions, follow their text when the window is resized and lines re-wrap,
+and keep their size in cells when the font is zoomed. The alternate screen
+has its own images. `ESC [ 2 J` (`clear`) removes the images on the screen
+and a reset removes all of them. Each screen keeps up to 320 MiB of image
+data; images without placements are evicted first. Programs find out the
+cell size from the pixel size in `TIOCGWINSZ` or with `CSI 14 t`,
+`CSI 16 t` and `CSI 18 t`, which st now answers.
+
 ### Drag and drop
 
 Dropping files (`text/uri-list`) or plain text (`text/plain`) from another X
@@ -403,7 +452,12 @@ The suite covers:
   prefixes, underline styles and colours, OSC 8 links and their table, OSC 7,
   DECRQM/DA2/XTVERSION/XTGETTCAP replies, synchronized output, box-drawing
   geometry, search matching (smart case, wrapped lines, wide characters) and
-  navigation, and the new-terminal directory and arguments.
+  navigation, the new-terminal directory and arguments, and the kitty
+  graphics protocol (parsing, chunked/zlib/PNG/indexed/file/temporary-file/
+  shared-memory transmission, replies and quiet modes, placements and cursor
+  movement, relative placements, deletions, scrolling with and without
+  margins, re-wrapping, the alternate screen, animation, composition, quota
+  eviction and Unicode placeholders).
 * Rendering: screenshots of the configured font, an explicit font, and a zoomed
   terminal exercise bold/faint/italic/underline/struck/reverse/invisible
   attributes, palette/true colour cells, DEC line drawing, wide characters and
@@ -425,6 +479,10 @@ The suite covers:
   the rendering screenshots.
 * Terminal queries: DECRQM, DA2 and XTGETTCAP replies are read back through
   the pty.
+* Kitty graphics: a client inside st queries support, sends a chunked RGBA
+  image, a scaled PNG under the text, a Unicode placeholder image and an
+  image below cell backgrounds; their pixels are checked in a screenshot,
+  then one image is deleted and checked to be gone.
 * Scrollback search: `Ctrl+Shift+F`, typing a query and `Esc` leave the view
   on a match in the history.
 * `Ctrl+Shift+Enter` starts a new st whose working directory is the shell's.
@@ -441,6 +499,8 @@ The suite covers:
 | `src/icon.rs` | the 16x16 and 32x32 images published as `_NET_WM_ICON` |
 | `src/boxdraw.rs` | rectangles for box-drawing characters and block elements |
 | `src/search.rs` | scrollback search: matcher, keys, highlights and search bar |
+| `src/graphics.rs` | kitty graphics protocol: commands, images, placements, animation |
+| `src/ximage.rs` | drawing images with XRender, in layers around the text |
 | `src/ffi.rs` | fontconfig bindings and variadic Xlib entry points |
 
 The C globals (`term`, `sel`, `win`, `xw`, `dc`, …) live in one `App` value.
@@ -485,6 +545,9 @@ destroy callbacks can reach the state; the rest is regular Rust ownership.
   `THEME` to `DARK_THEME` in `src/config.rs` for the original st colours. The
   window also publishes a simple terminal `_NET_WM_ICON` in two sizes for
   task switchers and panels.
+* Images through the kitty graphics protocol (APC `G` sequences) and the
+  `CSI 14/16/18 t` size reports are supported; the original ignores APC.
+  This adds the `png` and `flate2` crates as dependencies.
 * Styled/coloured underlines, OSC 8 hyperlinks, OSC 7, synchronized output
   (mode 2026) and the DECRQM, DA2, XTVERSION and XTGETTCAP queries are
   supported; the original ignores them (and reads `4:3` as underline plus

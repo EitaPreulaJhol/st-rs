@@ -522,6 +522,66 @@ query_test da2 '\033[>c' 12 '\033[>1;903;0c'
 query_test xtgettcap '\033P+q436F\033\\' 18 '\033P1+r436F=323536\033\\'
 
 # ---------------------------------------------------------------------------
+# Kitty graphics protocol
+# ---------------------------------------------------------------------------
+
+kitty_test() {
+	local widf="$WORK/wid_kitty" errf="$WORK/kitty_err"
+	local shot="$SHOTS/kitty.xwd" shot2="$SHOTS/kitty_deleted.xwd"
+	rm -f "$widf" "$errf" "$WORK"/kitty_*
+	"$BIN" -g 40x10 -A 1 -f "$DEFAULT_FONT" -e sh -c \
+		"echo \$WINDOWID > '$widf'; exec python3 tests/docker/kitty.py '$WORK'" \
+		>/dev/null 2>"$errf" &
+	local pid=$!
+	wait_file "$widf" || { cat "$errf"; fail "kitty test did not start"; }
+	wait_file "$WORK/kitty_ready" || { cat "$errf"; fail "kitty client did not finish"; }
+	local wid cw ch
+	wid=$(cat "$widf")
+	read -r cw ch <"$WORK/kitty_cell"
+	"$XTOOL" focus "$wid"
+	sleep 0.6
+	xwd -id "$wid" -silent -out "$shot"
+
+	grep -q '^^\[_Gi=31;OK^\[\\^\[\[?' "$WORK/kitty_replies" ||
+		{ cat "$WORK/kitty_replies"; fail "no reply to the graphics query before DA1"; }
+	grep -q '^^\[_Gi=1;OK^\[\\$' "$WORK/kitty_replies" ||
+		{ cat "$WORK/kitty_replies"; fail "no OK for the chunked image"; }
+
+	kitty_px() { # SHOT X Y WANT_RGB WHAT
+		local r g b a
+		read -r r g b a <<<"$(python3 tests/docker/xwd.py pixel "$1" "$2" "$3")"
+		[ "$r $g $b" = "$4" ] || fail "$5: pixel ($2,$3) is '$r $g $b', expected '$4'"
+		printf 'ok: %s\n' "$5"
+	}
+	# Cell centres, inside the 2-pixel border.
+	cx() { echo $((2 + $1 * cw + cw / 2)); }
+	cy() { echo $((2 + $1 * ch + ch / 2)); }
+	kitty_px "$shot" 2 2 "255 0 0" "image at the top left corner"
+	kitty_px "$shot" "$((2 + 3 * cw - 1))" "$((2 + 2 * ch - 1))" "255 0 0" "image fills 3x2 cells"
+	kitty_px "$shot" "$((2 + 3 * cw + 1))" "$(cy 0)" "255 255 255" "image ends after 3 columns"
+	kitty_px "$shot" "$((2 + 11 * cw))" "$(cy 3)" "0 255 0" "PNG scaled to c=2,r=1"
+	kitty_px "$shot" "$(cx 0)" "$(cy 5)" "0 0 255" "placeholder cell (0,0)"
+	kitty_px "$shot" "$(cx 1)" "$(cy 6)" "0 0 255" "placeholder cell (1,1), inferred column"
+	kitty_px "$shot" "$(cx 2)" "$(cy 6)" "255 255 255" "no image past the placeholders"
+	kitty_px "$shot" "$(cx 0)" "$(cy 8)" "0 0 255" "cell background above a z<INT32_MIN/2 image"
+	kitty_px "$shot" "$(cx 1)" "$(cy 8)" "255 255 0" "image above the default background"
+
+	touch "$WORK/kitty_go"
+	wait_file "$WORK/kitty_deleted" || fail "kitty client did not delete"
+	sleep 0.6
+	xwd -id "$wid" -silent -out "$shot2"
+	kitty_px "$shot2" 2 2 "255 255 255" "deleted image is gone"
+	kitty_px "$shot2" "$(cx 0)" "$(cy 5)" "0 0 255" "other images stay"
+
+	kill "$pid" 2>/dev/null || true
+	wait "$pid" 2>/dev/null || true
+	[ ! -s "$errf" ] || { cat "$errf"; fail "stderr from kitty test"; }
+}
+
+step "kitty graphics protocol: images, placeholders, layers, deletion"
+kitty_test
+
+# ---------------------------------------------------------------------------
 # Scrollback search
 # ---------------------------------------------------------------------------
 

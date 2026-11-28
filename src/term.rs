@@ -13,6 +13,7 @@ extern "C" {
 use crate::app::*;
 use crate::config;
 use crate::config::{DEFAULTBG, DEFAULTFG, TABSPACES};
+use crate::graphics;
 
 // ---------------------------------------------------------------------------
 // Small I/O helpers
@@ -1388,6 +1389,7 @@ impl App {
 
     pub fn tswapscreen(&mut self) {
         std::mem::swap(&mut self.term.line, &mut self.term.alt);
+        std::mem::swap(&mut self.gfx, &mut self.gfx_alt);
         self.term.mode ^= MODE_ALTSCREEN;
         self.term.scr = 0;
         self.tfulldirt();
@@ -1450,6 +1452,12 @@ impl App {
     }
 
     pub fn tscrolldown(&mut self, orig: i32, n: i32) {
+        self.tscrolldown_(orig, n, true);
+    }
+
+    /// Scroll the region from `orig` down by `n` lines; `images` moves the
+    /// graphics placements along (insert line does not).
+    fn tscrolldown_(&mut self, orig: i32, n: i32, images: bool) {
         let n = limit(n, 0, self.term.bot - orig + 1);
         if n == 0 {
             return;
@@ -1460,6 +1468,9 @@ impl App {
         for i in (orig + n..=self.term.bot).rev() {
             self.term.line.swap(i as usize, (i - n) as usize);
         }
+        if images {
+            self.gfx_scroll(orig, n, false);
+        }
 
         if self.term.scr == 0 {
             self.selscroll(orig, n);
@@ -1467,17 +1478,24 @@ impl App {
     }
 
     pub fn tscrollup(&mut self, orig: i32, n: i32, record: bool) {
+        self.tscrollup_(orig, n, record, true);
+    }
+
+    /// Scroll the region from `orig` up by `n` lines, saving them in the
+    /// history with `record`; `images` moves the graphics placements along
+    /// (delete line does not).
+    fn tscrollup_(&mut self, orig: i32, n: i32, record: bool, images: bool) {
         let n = limit(n, 0, self.term.bot - orig + 1);
         if n == 0 {
             return;
         }
 
-        if record
+        let recorded = record
             && !self.is_set(MODE_ALTSCREEN)
             && orig == 0
             && self.term.top == 0
-            && self.term.bot == self.term.row - 1
-        {
+            && self.term.bot == self.term.row - 1;
+        if recorded {
             for i in 0..n {
                 let line = self.term.line[i as usize].clone();
                 self.histpush(line);
@@ -1490,10 +1508,26 @@ impl App {
         for i in orig..=self.term.bot - n {
             self.term.line.swap(i as usize, (i + n) as usize);
         }
+        if images {
+            self.gfx_scroll(orig, -n, recorded);
+        }
 
         if self.term.scr == 0 {
             self.selscroll(orig, -n);
         }
+    }
+
+    /// Move image placements with text scrolled by `amt` lines in the region
+    /// from `orig` to the bottom margin.  Placements that scroll past the
+    /// history (`recorded`) or off the screen are dropped.
+    fn gfx_scroll(&mut self, orig: i32, amt: i32, recorded: bool) {
+        let full = amt < 0 && orig == 0 && self.term.top == 0 && self.term.bot == self.term.row - 1;
+        let lim = if recorded {
+            -(config::SCROLLBACK as i32)
+        } else {
+            0
+        };
+        self.gfx.scroll(orig, self.term.bot, amt, full, lim);
     }
 
     pub fn selscroll(&mut self, orig: i32, n: i32) {
@@ -1637,13 +1671,13 @@ impl App {
 
     pub fn tinsertblankline(&mut self, n: i32) {
         if between(self.term.c.y, self.term.top, self.term.bot) {
-            self.tscrolldown(self.term.c.y, n);
+            self.tscrolldown_(self.term.c.y, n, false);
         }
     }
 
     pub fn tdeleteline(&mut self, n: i32) {
         if between(self.term.c.y, self.term.top, self.term.bot) {
-            self.tscrollup(self.term.c.y, n, false);
+            self.tscrollup_(self.term.c.y, n, false, false);
         }
     }
 }
@@ -2068,6 +2102,7 @@ impl App {
                             let alt = self.is_set(MODE_ALTSCREEN);
                             if alt {
                                 self.tclearregion(0, 0, self.term.col - 1, self.term.row - 1);
+                                self.gfx.clear_all();
                             }
                             if set ^ (alt as i32) != 0 {
                                 self.tswapscreen();
@@ -2084,6 +2119,7 @@ impl App {
                             let alt = self.is_set(MODE_ALTSCREEN);
                             if alt {
                                 self.tclearregion(0, 0, self.term.col - 1, self.term.row - 1);
+                                self.gfx.clear_all();
                             }
                             if set ^ (alt as i32) != 0 {
                                 self.tswapscreen();
@@ -2236,6 +2272,18 @@ impl App {
                     _ => {}
                 }
             }
+            b't' => {
+                // XTWINOPS: size reports, used to size images.
+                let reply = match arg0 {
+                    14 => Some(format!("\x1b[4;{};{}t", self.win.th, self.win.tw)),
+                    16 => Some(format!("\x1b[6;{};{}t", self.win.ch, self.win.cw)),
+                    18 => Some(format!("\x1b[8;{};{}t", self.term.row, self.term.col)),
+                    _ => None,
+                };
+                if let Some(r) = reply {
+                    self.ttywrite(r.as_bytes(), false);
+                }
+            }
             b'c' => {
                 // DA -- Device Attributes
                 if arg0 == 0 {
@@ -2324,7 +2372,11 @@ impl App {
                         }
                         self.tclearregion(0, self.term.c.y, self.term.c.x, self.term.c.y);
                     }
-                    2 => self.tclearregion(0, 0, self.term.col - 1, self.term.row - 1),
+                    2 => {
+                        self.tclearregion(0, 0, self.term.col - 1, self.term.row - 1);
+                        // The clear command clears images too.
+                        self.gfx.clear_screen();
+                    }
                     _ => self.csi_unknown(),
                 }
             }
@@ -2549,6 +2601,17 @@ impl App {
         ];
 
         self.term.esc &= !(ESC_STR_END | ESC_STR);
+        if self.strescseq.type_ == b'_' {
+            // APC: kitty graphics commands (`G...`); anything else is
+            // ignored.  Handled before strparse(), which copies the buffer.
+            let buf = std::mem::take(&mut self.strescseq.buf);
+            let len = self.strescseq.len.min(buf.len());
+            if let Some(body) = buf[..len].strip_prefix(b"G") {
+                self.kitty_graphics(body);
+            }
+            self.strescseq.buf = buf;
+            return;
+        }
         self.strparse();
 
         let narg = self.strescseq.narg;
@@ -2714,6 +2777,64 @@ impl App {
 
         eprint!("erresc: unknown str ");
         self.strdump();
+    }
+
+    /// Handle a kitty graphics command and move the cursor past a displayed
+    /// image, scrolling when it reaches below the scroll region.
+    pub fn kitty_graphics(&mut self, body: &[u8]) {
+        let ctx = graphics::Ctx {
+            cx: self.term.c.x,
+            cy: self.term.c.y,
+            rows: self.term.row,
+            cols: self.term.col,
+        };
+        let out = self.gfx.handle(body, &ctx, std::time::Instant::now());
+        if let Some(r) = &out.reply {
+            self.ttywrite(r, false);
+        }
+        if let Some((mut x, mut y)) = out.cursor {
+            if x >= self.term.col {
+                x = 0;
+                y += 1;
+            }
+            if y > self.term.bot {
+                // One line at a time, as the index control would: an image
+                // taller than the region still scrolls by its full height.
+                let mut n = y - self.term.bot;
+                let region = self.term.bot - self.term.top + 1;
+                while n > 0 {
+                    let k = min(n, region);
+                    self.tscrollup(self.term.top, k, true);
+                    n -= k;
+                }
+                y = self.term.bot;
+            }
+            self.tmoveto(x, y);
+        }
+    }
+
+    /// Diacritics after an image placeholder (U+10EEEE) give its row,
+    /// column and the high byte of the image id.  They are kept with the
+    /// placeholder cell; returns false for any other character.
+    fn tplaceholder_mark(&mut self, u: Rune) -> bool {
+        let mut x = self.term.c.x;
+        let y = self.term.c.y as usize;
+        if self.term.c.state & CURSOR_WRAPNEXT == 0 {
+            if x == 0 {
+                return false;
+            }
+            x -= 1;
+        }
+        let g = &mut self.term.line[y][x as usize];
+        if g.u != graphics::PLACEHOLDER {
+            return false;
+        }
+        let Some(v) = graphics::diacritic_value(u) else {
+            return false;
+        };
+        graphics::ph_push(&mut g.ph, v);
+        self.term.dirty[y] = true;
+        true
     }
 
     /// XTGETTCAP: answer each hex-encoded capability name in `names`
@@ -2884,6 +3005,8 @@ impl App {
             }
             0x63 => {
                 // RIS
+                self.gfx.clear_all();
+                self.gfx_alt.clear_all();
                 self.treset();
                 self.resettitle();
                 self.xloadcols();
@@ -2984,6 +3107,12 @@ impl App {
             return;
         }
 
+        // Not keyed on the width: wcwidth() of these combining marks depends
+        // on the locale.
+        if u >= 0x300 && self.tplaceholder_mark(u) {
+            return;
+        }
+
         if self.term.scr == 0 && self.selected(self.term.c.x, self.term.c.y) {
             self.selclear();
         }
@@ -3044,6 +3173,20 @@ impl App {
         let buflen = buflen as usize;
         let mut n = 0usize;
         while n < buflen {
+            // Inside a control string (image data can be megabytes) plain
+            // ASCII is appended in bulk; terminators and anything else go
+            // through tputc().
+            if self.term.esc & ESC_STR != 0 && !show_ctrl && !self.is_set(MODE_PRINT) {
+                let start = n;
+                while n < buflen && buf[n] < 0x80 && !matches!(buf[n], 0x07 | 0x18 | 0x1a | 0x1b) {
+                    n += 1;
+                }
+                if n > start {
+                    self.strescseq.buf.extend_from_slice(&buf[start..n]);
+                    self.strescseq.len += n - start;
+                    continue;
+                }
+            }
             let charsize;
             let mut u: Rune = 0;
             if self.is_set(MODE_UTF8) {
@@ -3105,6 +3248,13 @@ impl App {
             }
             self.term.line.drain(0..shift);
             self.term.alt.drain(0..shift);
+            let lim = if self.is_set(MODE_ALTSCREEN) {
+                0
+            } else {
+                -(config::SCROLLBACK as i32)
+            };
+            self.gfx.shift(-(shift as i32), lim);
+            self.gfx_alt.shift(-(shift as i32), 0);
         }
 
         self.term.line.truncate(row as usize);
@@ -3208,6 +3358,19 @@ impl App {
         // With a pending wrap the cursor sits past the last written cell.
         let wrapnext = cur.state & CURSOR_WRAPNEXT != 0;
 
+        // Image placements follow their anchor cell like the cursor does.
+        let hist_len = self.term.hist.len() as i32;
+        let anchors = self.gfx.anchors();
+        let mut anchor_rows: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+        for (k, &(r, _)) in anchors.iter().enumerate() {
+            let a = hist_len + r;
+            if a >= 0 && (a as usize) < hist_len as usize + self.term.line.len() {
+                anchor_rows.entry(a as usize).or_default().push(k);
+            }
+        }
+        // (logical line, offset in it, columns past its text)
+        let mut anchor_at: Vec<Option<(usize, usize, usize)>> = vec![None; anchors.len()];
+
         // Join the physical rows (history first) into logical lines.
         let src: Vec<&Line> = self.term.hist.iter().chain(self.term.line.iter()).collect();
         let mut logical: Vec<Vec<Glyph>> = Vec::new();
@@ -3237,6 +3400,11 @@ impl App {
                 }
                 cur_offset = pending.len() + off;
             }
+            for &k in anchor_rows.get(&i).map(Vec::as_slice).unwrap_or_default() {
+                let col = anchors[k].1.max(0) as usize;
+                let off = col.min(n);
+                anchor_at[k] = Some((logical.len(), pending.len() + off, col - off));
+            }
             pending.extend_from_slice(&line[..n]);
             if !wrapped {
                 logical.push(std::mem::take(&mut pending));
@@ -3255,12 +3423,21 @@ impl App {
             mode: ATTR_NULL,
             ..Glyph::default()
         };
+        let mut by_logical: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+        for (k, a) in anchor_at.iter().enumerate() {
+            if let Some((li, _, _)) = a {
+                by_logical.entry(*li).or_default().push(k);
+            }
+        }
+        // New (absolute row, column) of each anchor.
+        let mut anchor_new: Vec<Option<(usize, usize)>> = vec![None; anchors.len()];
         let mut rows: Vec<Line> = Vec::new();
         let mut cur_abs_row = 0usize;
         let mut cur_col = 0usize;
         let mut cur_wrapnext = false;
         for (li, cells) in logical.iter().enumerate() {
             let here = li == cur_logical;
+            let line_anchors = by_logical.get(&li).map(Vec::as_slice).unwrap_or_default();
             let mut line = vec![blank; new_col];
             let mut x = 0usize;
 
@@ -3282,10 +3459,20 @@ impl App {
                     cur_abs_row = rows.len();
                     cur_col = x;
                 }
+                for &k in line_anchors {
+                    if anchor_at[k].is_some_and(|(_, off, _)| off == ci) {
+                        anchor_new[k] = Some((rows.len(), x));
+                    }
+                }
                 line[x] = g;
                 x += 1;
             }
 
+            for &k in line_anchors {
+                if anchor_at[k].is_some_and(|(_, off, _)| off >= cells.len()) {
+                    anchor_new[k] = Some((rows.len(), x));
+                }
+            }
             if here && cur_offset >= cells.len() {
                 cur_abs_row = rows.len();
                 cur_col = x;
@@ -3339,6 +3526,23 @@ impl App {
         }
         self.term.scr = limit(self.term.scr, 0, self.term.hist.len() as i32);
         self.selclear();
+
+        if !anchors.is_empty() {
+            // Anchors off the old screen keep their distance to the cursor.
+            let dy = self.term.c.y - cur.y;
+            let moved: Vec<(i32, i32)> = anchors
+                .iter()
+                .enumerate()
+                .map(|(k, &(r, c))| match (anchor_new[k], anchor_at[k]) {
+                    (Some((row, x)), Some((_, _, extra))) => (
+                        row as i32 - start as i32,
+                        min((x + extra) as i32, col - 1),
+                    ),
+                    _ => (r + dy, min(c, col - 1)),
+                })
+                .collect();
+            self.gfx.set_anchors(&moved, -(self.term.hist.len() as i32));
+        }
     }
 
     pub fn resettitle(&mut self) {
@@ -3491,10 +3695,12 @@ impl App {
         self.search_predraw();
 
         // While viewing history, all visible rows depend on the offset; a
-        // normal dirty-row update would mark the wrong screen rows.
-        if self.term.scr != 0 {
+        // normal dirty-row update would mark the wrong screen rows.  Images
+        // can cover any row, so their changes redraw everything too.
+        if self.term.scr != 0 || self.gfx.gen != self.ximg.gen || self.ximg.layered {
             self.tfulldirt();
         }
+        self.ximg.gen = self.gfx.gen;
 
         self.term.ocx = limit(ocx, 0, self.term.col - 1);
         self.term.ocy = limit(ocy, 0, self.term.row - 1);
@@ -3505,7 +3711,10 @@ impl App {
             cx = max(cx - 1, 0);
         }
 
-        self.drawregion(0, 0, self.term.col, self.term.row);
+        self.ximg.layered = self.gfx.has_content() && self.drawlayered();
+        if !self.ximg.layered {
+            self.drawregion(0, 0, self.term.col, self.term.row);
+        }
         if let Some(bar) = self.searchbar() {
             // Drawn over the last row on every frame; closing the bar marks
             // the screen dirty.
@@ -3518,6 +3727,7 @@ impl App {
         self.term.ocx = cx;
         self.term.ocy = self.term.c.y;
         self.xfinishdraw();
+        self.image_cleanup();
         if ocx != self.term.ocx || ocy != self.term.ocy {
             self.xximspot(self.term.ocx, self.term.ocy);
         }
@@ -4517,5 +4727,211 @@ mod tests {
         app.cwd = Some(b"/nonexistent/dir".to_vec());
         PID.store(std::process::id() as i32, Ordering::Relaxed);
         assert_eq!(app.newterm_dir(), std::env::current_dir().ok());
+    }
+    // -- kitty graphics protocol ------------------------------------------
+
+    fn b64(data: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in data.chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for k in 0..4 {
+                s.push(if k <= c.len() { T[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+            }
+        }
+        s
+    }
+
+    fn gfx_app(cols: i32, rows: i32) -> App {
+        let mut app = new_app(cols, rows);
+        app.win.cw = 10;
+        app.win.ch = 20;
+        app.gfx.set_cell(10, 20);
+        app.gfx_alt.set_cell(10, 20);
+        app
+    }
+
+    /// `ESC _ G <ctrl> ; <w x h RGBA pixels> ESC \`
+    fn send_image(app: &mut App, ctrl: &str, w: usize, h: usize) {
+        let seq = format!("\x1b_G{},f=32,s={},v={};{}\x1b\\", ctrl, w, h, b64(&vec![200u8; w * h * 4]));
+        feed(app, seq.as_bytes());
+    }
+
+    fn placement(app: &App, id: u32) -> (i32, i32) {
+        let img = &app.gfx.images[app.gfx.image_by_id(id).unwrap()];
+        (img.placements[0].row, img.placements[0].col)
+    }
+
+    #[test]
+    fn kitty_image_is_displayed_and_moves_the_cursor() {
+        let mut app = gfx_app(20, 5);
+        feed(&mut app, b"\x1b[2;3H");
+        send_image(&mut app, "a=T,i=1", 25, 30);
+        assert_eq!(app.test_out, b"\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(placement(&app, 1), (1, 2));
+        // 25x30 pixels cover 3x2 cells: right of the image, on its last row.
+        assert_eq!((app.term.c.x, app.term.c.y), (5, 2));
+        assert_eq!(row_text(&app, 1).trim(), "", "no text is written");
+        // A BEL terminated APC works too, and C=1 keeps the cursor.
+        app.test_out.clear();
+        feed(&mut app, b"\x1b_Ga=p,i=1,p=2,C=1\x07");
+        assert_eq!(app.test_out, b"\x1b_Gi=1,p=2;OK\x1b\\");
+        assert_eq!((app.term.c.x, app.term.c.y), (5, 2));
+        // Other APC strings are ignored.
+        app.test_out.clear();
+        feed(&mut app, b"\x1b_Xhello\x1b\\x");
+        assert!(app.test_out.is_empty());
+        assert_eq!(cell(&app, 5, 2).u, b'x' as Rune);
+    }
+
+    #[test]
+    fn kitty_chunked_upload_through_twrite() {
+        let mut app = gfx_app(20, 5);
+        let data = b64(&vec![1u8; 8 * 8 * 4]);
+        let (a, b) = data.split_at(100);
+        feed(&mut app, format!("\x1b_Ga=t,f=32,s=8,v=8,i=7,m=1;{}\x1b\\", a).as_bytes());
+        assert!(app.test_out.is_empty());
+        // Split in the middle of the escape sequences, as reads from the pty
+        // are.
+        let tail = format!("\x1b_Gm=0;{}\x1b\\", b);
+        let (t1, t2) = tail.as_bytes().split_at(30);
+        feed(&mut app, t1);
+        feed(&mut app, t2);
+        assert_eq!(app.test_out, b"\x1b_Gi=7;OK\x1b\\");
+        assert_eq!(app.gfx.images[0].frames[0].data, vec![1u8; 256]);
+    }
+
+    #[test]
+    fn kitty_query_is_answered_before_device_attributes() {
+        let mut app = gfx_app(20, 5);
+        feed(&mut app, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        let mut want = b"\x1b_Gi=31;OK\x1b\\".to_vec();
+        want.extend_from_slice(config::VTIDEN);
+        assert_eq!(app.test_out, want);
+        assert!(app.gfx.images.is_empty());
+    }
+
+    #[test]
+    fn kitty_images_scroll_with_the_text() {
+        let mut app = gfx_app(20, 5);
+        feed(&mut app, b"\x1b[4;1H");
+        send_image(&mut app, "a=T,i=1,q=2", 10, 20);
+        assert_eq!(placement(&app, 1), (3, 0));
+        feed(&mut app, b"\r\n\r\n\r\n");
+        assert_eq!(placement(&app, 1), (1, 0));
+        feed(&mut app, b"\r\n\r\n\r\n");
+        assert_eq!(placement(&app, 1), (-2, 0), "into the scrollback");
+
+        // An image taller than the space below the cursor scrolls the screen.
+        let mut app = gfx_app(20, 5);
+        feed(&mut app, b"\x1b[5;1H");
+        send_image(&mut app, "a=T,i=2,q=2", 10, 100);
+        assert_eq!(placement(&app, 2), (0, 0));
+        assert_eq!((app.term.c.x, app.term.c.y), (1, 4));
+        assert_eq!(app.term.hist.len(), 4);
+    }
+
+    #[test]
+    fn kitty_images_and_scroll_regions() {
+        let mut app = gfx_app(20, 8);
+        feed(&mut app, b"\x1b[3;1H");
+        send_image(&mut app, "a=T,i=1,q=2", 10, 20);
+        feed(&mut app, b"\x1b[7;1H");
+        send_image(&mut app, "a=T,i=2,q=2", 10, 20);
+        // Margins 2..5 (1-based): index at the bottom margin.
+        feed(&mut app, b"\x1b[2;5r\x1b[5;1H\n");
+        assert_eq!(placement(&app, 1), (1, 0), "inside the region: moved");
+        assert_eq!(placement(&app, 2), (6, 0), "outside: untouched");
+        feed(&mut app, b"\n");
+        assert!(app.gfx.images[0].placements.is_empty(), "scrolled out of the region");
+        // Deleting and inserting lines leave images alone.
+        feed(&mut app, b"\x1b[r\x1b[1;1H\x1b[2M\x1b[3L");
+        assert_eq!(placement(&app, 2), (6, 0));
+    }
+
+    #[test]
+    fn kitty_clear_screen() {
+        let mut app = gfx_app(20, 5);
+        send_image(&mut app, "a=T,i=1,q=2", 10, 20);
+        send_image(&mut app, "a=t,i=2,q=2", 10, 20);
+        feed(&mut app, b"\x1b[H\x1b[2J");
+        assert!(!app.gfx.has_content());
+        assert_eq!(app.gfx.images.len(), 2, "image data with ids is kept");
+        // RIS (ESC c) also reloads colours and the title through X, so only
+        // what it does to images is exercised here.
+        app.gfx.clear_all();
+        assert!(app.gfx.images.is_empty());
+    }
+
+    #[test]
+    fn kitty_alternate_screen_has_its_own_images() {
+        let mut app = gfx_app(20, 5);
+        send_image(&mut app, "a=T,i=1,q=2", 10, 20);
+        feed(&mut app, b"\x1b[?1049h");
+        assert!(!app.gfx.has_content());
+        send_image(&mut app, "a=T,i=2,q=2", 10, 20);
+        assert!(app.gfx.image_by_id(1).is_none());
+        feed(&mut app, b"\x1b[?1049l");
+        assert!(app.gfx.image_by_id(1).is_some());
+        assert!(app.gfx.image_by_id(2).is_none());
+        assert!(app.gfx_alt.images.is_empty(), "leaving clears the alternate screen");
+    }
+
+    #[test]
+    fn kitty_placeholder_diacritics_stay_with_their_cell() {
+        let mut app = gfx_app(4, 3);
+        feed(&mut app, "\x1b[38;5;42m\u{10EEEE}\u{0305}\u{030D}\u{10EEEE}\u{10EEEE}\u{10EEEE}\u{030D}\u{030E}".as_bytes());
+        assert_eq!((app.term.c.x, app.term.c.y), (3, 0));
+        let line = app.term.line[0].clone();
+        let cells = graphics::placeholder_cells(&line);
+        let rc: Vec<(u32, u32, u32)> = cells.iter().map(|c| (c.row, c.col, c.img)).collect();
+        // The last cell sits at the right margin (pending wrap) and still
+        // gets its diacritics.
+        assert_eq!(rc, vec![(0, 1, 42), (0, 2, 42), (0, 3, 42), (1, 2, 42)]);
+        // Combining characters elsewhere behave as before.
+        feed(&mut app, "\r\n\u{0305}".as_bytes());
+        assert_eq!(cell(&app, 0, 1).ph, 0);
+    }
+
+    #[test]
+    fn kitty_reflow_keeps_images_with_their_text() {
+        let mut app = gfx_app(10, 10);
+        feed(&mut app, b"0123456789\r\nabcdef\r\n");
+        feed(&mut app, b"\x1b[2;4H");
+        send_image(&mut app, "a=T,i=1,q=2,C=1", 10, 20);
+        assert_eq!(placement(&app, 1), (1, 3));
+        // The first line wraps onto two rows at 5 columns: the image, anchored
+        // on "d" of the second line, moves down a row.
+        let row_of = |app: &App, text: &str| (0..app.term.row).find(|&y| row_text(app, y).starts_with(text));
+        app.tresize(5, 10);
+        assert_eq!(placement(&app, 1), (row_of(&app, "abcde").unwrap(), 3));
+        app.tresize(10, 10);
+        assert_eq!(placement(&app, 1), (row_of(&app, "abcdef").unwrap(), 3));
+        assert_eq!(placement(&app, 1), (1, 3));
+        // Anchored past the text of its line: the offset is kept.
+        feed(&mut app, b"\x1b[3;9H");
+        send_image(&mut app, "a=T,i=2,q=2,C=1", 10, 20);
+        app.tresize(20, 10);
+        assert_eq!(placement(&app, 2), (2, 8));
+    }
+
+    #[test]
+    fn kitty_resize_that_drops_rows_shifts_images() {
+        let mut app = gfx_app(10, 6);
+        feed(&mut app, b"\x1b[3;1H");
+        send_image(&mut app, "a=T,i=1,q=2,C=1", 10, 20);
+        feed(&mut app, b"\x1b[6;1H");
+        // The cursor row has to stay: two rows go into the history.
+        app.tresize(10, 4);
+        assert_eq!(placement(&app, 1), (0, 0));
+    }
+
+    #[test]
+    fn window_size_reports() {
+        let mut app = gfx_app(20, 5);
+        app.win.tw = 200;
+        app.win.th = 100;
+        feed(&mut app, b"\x1b[14t\x1b[16t\x1b[18t");
+        assert_eq!(app.test_out, b"\x1b[4;100;200t\x1b[6;20;10t\x1b[8;5;20t");
     }
 }

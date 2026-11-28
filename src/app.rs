@@ -135,6 +135,8 @@ pub struct Glyph {
     pub ucolor: u32,
     /// OSC 8 hyperlink: index into `App::links`, 0 for none.
     pub link: u32,
+    /// Diacritics after an image placeholder (`graphics::ph_get`).
+    pub ph: u32,
 }
 
 impl Glyph {
@@ -160,6 +162,15 @@ pub const UL_DASHED: u8 = 5;
 
 /// Tag for an explicitly set underline colour in `Glyph::ucolor`.
 pub const UCOLOR_SET: u32 = 1 << 31;
+
+// drawing phases (`App::drawphase`)
+pub const DRAW_ALL: u8 = 0;
+/// Backgrounds only.
+pub const DRAW_BG: u8 = 1;
+/// Backgrounds other than the default one.
+pub const DRAW_BG_NONDEFAULT: u8 = 2;
+/// Text and decorations without backgrounds.
+pub const DRAW_FG: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Arg(pub ArgVal);
@@ -210,6 +221,7 @@ impl TCursor {
                 bg,
                 ucolor: 0,
                 link: 0,
+                ph: 0,
             },
             x: 0,
             y: 0,
@@ -629,6 +641,16 @@ pub struct App {
 
     /// Scrollback search state while the search bar is open.
     pub search: Option<crate::search::Search>,
+
+    /// Kitty graphics protocol images of the screen in use, and of the
+    /// other one (swapped with the screens).
+    pub gfx: crate::graphics::Graphics,
+    pub gfx_alt: crate::graphics::Graphics,
+    /// Images uploaded to the X server.
+    pub ximg: crate::ximage::XImages,
+    /// Which layers `xdrawline` draws (`DRAW_*`), for drawing images
+    /// between the background and the text.
+    pub drawphase: u8,
 
     /// Bytes the terminal answered with, captured instead of written while
     /// unit tests run without a tty.

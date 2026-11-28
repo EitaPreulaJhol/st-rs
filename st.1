@@ -213,8 +213,10 @@ Besides the sequences of the original st,
 .B st
 understands styled and coloured underlines (SGR 4:0 to 4:5, 21, 58 and 59,
 with ITU T.416 colon sub-parameters), OSC 8 hyperlinks, OSC 7 working
-directory reports, synchronized output (mode 2026) and the queries DECRQM,
-DA2 (CSI > c), XTVERSION (CSI > q) and XTGETTCAP (DCS + q).
+directory reports, synchronized output (mode 2026), the queries DECRQM,
+DA2 (CSI > c), XTVERSION (CSI > q), XTGETTCAP (DCS + q) and the size reports
+CSI 14 t, CSI 16 t and CSI 18 t, and images sent with the kitty graphics
+protocol (APC G), including animation and Unicode placeholders.
 Box-drawing characters and block elements are drawn by st itself unless
 .B BOXDRAW
 is turned off.

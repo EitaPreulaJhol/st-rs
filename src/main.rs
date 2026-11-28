@@ -5,10 +5,12 @@
 mod app;
 mod boxdraw;
 mod config;
+mod graphics;
 mod ffi;
 mod search;
 mod icon;
 mod term;
+mod ximage;
 mod x;
 
 use std::ffi::CString;

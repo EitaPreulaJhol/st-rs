@@ -726,7 +726,7 @@ fn alpha_components(alpha: f32) -> (c_ushort, c_ulong) {
 
 /// Opacity of the cell background on screen row `y`, as a vertical ramp: the
 /// top row gets `GRAD_ALPHA + STAT_ALPHA`, the bottom row about `STAT_ALPHA`.
-fn gradient_alpha(y: i32, ch: i32, win_h: i32) -> c_ushort {
+pub(crate) fn gradient_alpha(y: i32, ch: i32, win_h: i32) -> c_ushort {
     if win_h <= 0 {
         return 0xffff;
     }
@@ -1165,6 +1165,8 @@ impl App {
             // character width and height
             self.win.cw = (self.dc.font.width as f32 * config::CWSCALE).ceil() as i32;
             self.win.ch = (self.dc.font.height as f32 * config::CHSCALE).ceil() as i32;
+            self.gfx.set_cell(self.win.cw, self.win.ch);
+            self.gfx_alt.set_cell(self.win.cw, self.win.ch);
 
             let dpy = self.xw.dpy;
             let scr = self.xw.scr;
@@ -1967,6 +1969,13 @@ impl App {
         // `y * ch` instead of `win_h - y * ch` in `gradient_alpha`.
         bg_col.color.alpha = gradient_alpha(y, self.win.ch, self.win.h);
 
+        // With images on screen, backgrounds and text are drawn in separate
+        // passes (`App::drawphase`).
+        let phase = self.drawphase;
+        if phase == DRAW_FG {
+            return self.xdrawglyphfg(specs, base, len, winx, winy, width, fg_col, bg_col, boxrunes);
+        }
+
         // Intelligent cleaning up of the borders.
         if x == 0 {
             self.xclear(
@@ -2001,15 +2010,61 @@ impl App {
         }
 
         // Clean up the region we want to draw to.
-        unsafe {
-            XftDrawRect(
-                self.xw.draw,
-                &bg_col,
-                winx,
-                winy,
-                width as c_uint,
-                self.win.ch as c_uint,
-            );
+        let defbg = if self.win_is_set(MODE_REVERSE) {
+            DEFAULTFG
+        } else {
+            DEFAULTBG
+        } as usize;
+        if phase != DRAW_BG_NONDEFAULT || bg_idx != Some(defbg) {
+            unsafe {
+                XftDrawRect(
+                    self.xw.draw,
+                    &bg_col,
+                    winx,
+                    winy,
+                    width as c_uint,
+                    self.win.ch as c_uint,
+                );
+            }
+        }
+        if phase != DRAW_ALL {
+            return;
+        }
+        self.xdrawglyphfg(specs, base, len, winx, winy, width, fg_col, bg_col, boxrunes);
+    }
+
+    /// The text and decorations of a run, without the background.
+    #[allow(clippy::too_many_arguments)]
+    fn xdrawglyphfg(
+        &mut self,
+        specs: &[XftGlyphFontSpec],
+        base: Glyph,
+        len: usize,
+        winx: i32,
+        winy: i32,
+        width: i32,
+        fg_col: XftColor,
+        bg_col: XftColor,
+        boxrunes: Option<&[Rune]>,
+    ) {
+        unsafe fn alloc_color(
+            dpy: *mut Display,
+            vis: *mut Visual,
+            cmap: Colormap,
+            r: c_ushort,
+            g: c_ushort,
+            b: c_ushort,
+            a: c_ushort,
+        ) -> XftColor {
+            let rc = XRenderColor {
+                red: r,
+                green: g,
+                blue: b,
+                alpha: a,
+            };
+            let mut c: XftColor = std::mem::zeroed();
+            XftColorAllocValue(dpy, vis, cmap, &rc, &mut c);
+            c
         }
 
         // Set the clip region because Xft is sometimes dirty.
@@ -2187,11 +2242,14 @@ impl App {
     }
 
     pub fn xdrawcursor(&mut self, cx: i32, cy: i32, mut g: Glyph, ox: i32, oy: i32, mut og: Glyph) {
-        // remove the old cursor
+        // remove the old cursor (a layered frame redrew everything already,
+        // and redrawing the cell would cover the images there)
         if self.selected(ox, oy) {
             og.mode ^= ATTR_REVERSE;
         }
-        self.xdrawglyph(og, ox, oy);
+        if !self.ximg.layered {
+            self.xdrawglyph(og, ox, oy);
+        }
 
         if self.win_is_set(MODE_HIDE) {
             return;
@@ -3186,6 +3244,16 @@ impl App {
                     to = config::BLINKTIMEOUT as i64;
                 }
                 timeout = to as f64;
+            }
+
+            // Animated images (kitty graphics protocol).
+            if self.gfx.tick(now) {
+                self.tfulldirt();
+            }
+            if let Some(next) = self.gfx.next_tick() {
+                let ms = next.saturating_duration_since(now).as_secs_f64() * 1e3;
+                let ms = ms.max(1.0);
+                timeout = if timeout < 0.0 { ms } else { timeout.min(ms) };
             }
 
             self.draw();
