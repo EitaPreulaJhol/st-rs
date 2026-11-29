@@ -364,6 +364,9 @@ pub struct STREscape {
     pub len: usize,
     pub args: [Vec<u8>; STR_ARG_SIZ],
     pub narg: usize,
+    /// The sequence was ended by BEL rather than ST; replies use the same
+    /// terminator, as xterm does.
+    pub bel: bool,
 }
 
 impl Default for STREscape {
@@ -374,6 +377,7 @@ impl Default for STREscape {
             len: 0,
             args: std::array::from_fn(|_| Vec::new()),
             narg: 0,
+            bel: false,
         }
     }
 }
@@ -383,6 +387,7 @@ impl STREscape {
         self.type_ = 0;
         self.len = 0;
         self.narg = 0;
+        self.bel = false;
         // The next sequence starts writing at the beginning of the buffer,
         // like `strescseq.len = 0` in the C original.
         self.buf.clear();

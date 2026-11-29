@@ -2481,9 +2481,10 @@ impl App {
             }
             b's' => self.tcursor(CursorMovement::Save),
             b'u' => {
-                if priv_ {
-                    self.csi_unknown();
-                } else {
+                // `CSI ? u` queries the kitty keyboard protocol flags.  It is
+                // not supported, so stay silent: programs then fall back on
+                // the DA1 reply they send after it.
+                if !priv_ {
                     self.tcursor(CursorMovement::Load);
                 }
             }
@@ -2528,7 +2529,7 @@ impl App {
         };
 
         let buf = format!(
-            "\x1b]{}{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x07",
+            "\x1b]{}{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
             if is_osc4 { "4;" } else { "" },
             num,
             r,
@@ -2536,7 +2537,8 @@ impl App {
             g,
             g,
             b,
-            b
+            b,
+            if self.strescseq.bel { "\x07" } else { "\x1b\\" }
         );
         if buf.len() >= 32 {
             eprintln!("error: truncation occurred while printing osc response");
@@ -2893,6 +2895,7 @@ impl App {
                 // BEL
                 if self.term.esc & ESC_STR_END != 0 {
                     // backwards compatibility to xterm
+                    self.strescseq.bel = true;
                     self.strhandle();
                 } else {
                     self.xbell();
@@ -4580,6 +4583,35 @@ mod tests {
         // kitty keyboard query must not restore the cursor.
         feed(&mut app, b"\x1b[s\x1b[1;5H\x1b[<uB");
         assert_eq!(cell(&app, 4, 0).u, b'B' as Rune);
+    }
+
+    #[test]
+    fn kitty_keyboard_query_is_ignored() {
+        let mut app = new_app(20, 3);
+        // `CSI ? u` gets no reply, so the DA1 reply sent after it is the
+        // first thing the program reads, and it does not restore the cursor.
+        feed(&mut app, b"\x1b[s\x1b[1;5H\x1b[?u\x1b[cB");
+        assert_eq!(app.test_out, config::VTIDEN);
+        assert_eq!(cell(&app, 4, 0).u, b'B' as Rune);
+    }
+
+    #[test]
+    fn osc_colour_reply_uses_query_terminator() {
+        let mut app = new_app(20, 3);
+        let white = x11::xft::XftColor {
+            pixel: 0,
+            color: x11::xrender::XRenderColor { red: 0xffff, green: 0x8000, blue: 0, alpha: 0xffff },
+        };
+        app.dc.col = vec![white; 260];
+        app.dc.collen = 260;
+        feed(&mut app, b"\x1b]11;?\x1b\\");
+        assert_eq!(app.test_out, b"\x1b]11;rgb:ffff/8080/0000\x1b\\");
+        app.test_out.clear();
+        feed(&mut app, b"\x1b]11;?\x07");
+        assert_eq!(app.test_out, b"\x1b]11;rgb:ffff/8080/0000\x07");
+        app.test_out.clear();
+        feed(&mut app, b"\x1b]4;1;?\x1b\\");
+        assert_eq!(app.test_out, b"\x1b]4;1;rgb:ffff/8080/0000\x1b\\");
     }
 
     #[test]
