@@ -1,7 +1,7 @@
 # Build st-rs and publish a GitHub release when a version tag is pushed.
 #
-#   git tag -a v0.11.0 -m "st-rs 0.11.0" -m "<release notes>"
-#   git push origin v0.11.0
+#   git tag -a v0.11.1 -m "st-rs 0.11.1" -m "<release notes>"
+#   git push origin v0.11.1
 #
 # The release notes are taken from the annotated tag's message.
 

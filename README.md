@@ -80,8 +80,8 @@ Releases are made by pushing an annotated tag that matches the version in
 `Cargo.toml`; its message becomes the release notes:
 
 ```sh
-git tag -a v0.11.0 -m "st-rs 0.11.0" -m "Release notes..."
-git push origin v0.11.0
+git tag -a v0.11.1 -m "st-rs 0.11.1" -m "Release notes..."
+git push origin v0.11.1
 ```
 
 ## Configuration
@@ -342,7 +342,7 @@ st also answers the queries programs use to discover these features:
 | --- | --- |
 | DECRQM, `CSI ? Ps $ p` / `CSI Ps $ p` | `CSI ? Ps ; Pm $ y` (1 set, 2 reset, 4 permanently reset, 0 unknown) |
 | DA2, `CSI > c` | `VTIDEN2` (`CSI > 1 ; 903 ; 0 c`) |
-| XTVERSION, `CSI > q` | `DCS > \| st 0.11.0-rs ST` (the crate version) |
+| XTVERSION, `CSI > q` | `DCS > \| st 0.11.1-rs ST` (the crate version) |
 | XTGETTCAP, `DCS + q <hex names> ST` | `TN`, `Co`, `RGB`, `Tc`, `Su`, `Smulx`, `Setulc`, `Sync`, `Ss`, `Se` |
 
 Other sequences with a `>`, `=` or `<` prefix (xterm's modifyOtherKeys,

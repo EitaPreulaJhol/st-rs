@@ -5,7 +5,7 @@
 PREFIX = /usr/local
 MANPREFIX = $(PREFIX)/share/man
 DESTDIR =
-VERSION = 0.11.0
+VERSION = 0.11.1
 CARGO = cargo
 DOCKER_COMPOSE = docker compose
 RELEASE = target/release/st
