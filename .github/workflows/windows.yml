@@ -1,0 +1,157 @@
+# Build st-rs for Windows.
+#
+# st is an X11 client that needs fork(2) and a POSIX pty, so it cannot be
+# linked against the Windows runtime directly: the portable way to get a
+# Windows binary out of this source tree is Cygwin, which provides both the
+# POSIX process/pty API and the Xlib/Xft client libraries.
+#
+# The resulting st.exe is a Cygwin program: it needs an X server on Windows
+# (Cygwin/X, VcXsrv or Xming) and the Cygwin runtime DLLs shipped in the
+# artifact.
+
+name: windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - "windows*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: windows-x86_64 (cygwin)
+    runs-on: windows-latest
+    env:
+      CYGWIN_ROOT: C:\cygwin
+      MIRROR: https://mirrors.kernel.org/sourceware/cygwin/
+      PACKAGES: >-
+        cygwin,bash,coreutils,sed,grep,gawk,tar,xz,ca-certificates,gcc-core,
+        binutils,make,pkg-config,pkgconf,libX11-devel,libXft-devel,
+        libfontconfig-devel,libfreetype-devel,libX11_6,libXft2,rust,cargo,
+        file,which,xorg-server,xorg-server-extra
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Cygwin toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $setup = Join-Path $env:RUNNER_TEMP "setup-x86_64.exe"
+          Invoke-WebRequest -Uri "https://cygwin.com/setup-x86_64.exe" -OutFile $setup
+
+          $pkgs = ($env:PACKAGES -replace "\s+", "")
+          $args = @(
+            "-q", "-O", "-n", "-N", "-d",
+            "-R", $env:CYGWIN_ROOT,
+            "-s", $env:MIRROR,
+            "-P", $pkgs
+          )
+
+          $ok = $false
+          foreach ($attempt in 1..3) {
+            Write-Host "cygwin setup, attempt $attempt"
+            $p = Start-Process -FilePath $setup -ArgumentList $args -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -eq 0 -and (Test-Path "$env:CYGWIN_ROOT\bin\cargo.exe")) {
+              $ok = $true
+              break
+            }
+            Write-Host "setup exit code: $($p.ExitCode)"
+            Start-Sleep -Seconds 15
+          }
+          if (-not $ok) { throw "the Cygwin toolchain could not be installed" }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ws = & "$env:CYGWIN_ROOT\bin\cygpath.exe" -u $env:GITHUB_WORKSPACE
+          Write-Host "cygwin workspace: $ws"
+          & "$env:CYGWIN_ROOT\bin\bash.exe" -lc "cd '$ws' && gcc --version | head -1 && rustc -Vv | head -1 && pkg-config --modversion x11 xft fontconfig"
+          & "$env:CYGWIN_ROOT\bin\bash.exe" -lc "cd '$ws' && cargo build --release --locked"
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+
+      - name: Inspect and smoke test
+        shell: pwsh
+        run: |
+          $ws = & "$env:CYGWIN_ROOT\bin\cygpath.exe" -u $env:GITHUB_WORKSPACE
+
+          & "$env:CYGWIN_ROOT\bin\bash.exe" -lc "cd '$ws' && ldd target/release/st.exe" 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP\ldd.txt"
+          if ($LASTEXITCODE -ne 0) { throw "ldd failed" }
+
+          Write-Host "--- the binary must be a 64-bit PE executable ---"
+          $bytes = [IO.File]::ReadAllBytes("$env:GITHUB_WORKSPACE\target\release\st.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0x8664) { throw ("unexpected PE machine type: 0x{0:x}" -f $machine) }
+          Write-Host ("PE machine: 0x{0:x4} (x86-64)" -f $machine)
+
+          Write-Host "--- smoke test under Xvfb ---"
+          $smoke = "cd '$ws' ; (Xvfb :99 -screen 0 800x600x24 >/tmp/xvfb.log 2>&1 &) ; " +
+                   "sleep 5 ; DISPLAY=:99 timeout 25 ./target/release/st.exe -e /bin/echo smoketest " +
+                   ">/tmp/st.out 2>/tmp/st.err ; echo `"st exit=`$?`" ; " +
+                   "echo '--- stderr ---' ; cat /tmp/st.err ; echo '--- xvfb ---' ; cat /tmp/xvfb.log"
+          & "$env:CYGWIN_ROOT\bin\bash.exe" -lc $smoke 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP\smoke.txt"
+          if (-not (Select-String -Path "$env:RUNNER_TEMP\smoke.txt" -Pattern "st exit=0|st exit=124" -Quiet)) {
+            throw "the terminal did not survive the smoke test"
+          }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "st-rs-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin") | Out-Null
+
+          $bin = "$env:GITHUB_WORKSPACE\target\release\st.exe"
+          Copy-Item $bin $stage
+          foreach ($f in @("st.info", "st.1", "LICENSE", "README.md")) {
+            $src = Join-Path $env:GITHUB_WORKSPACE $f
+            if (Test-Path $src) { Copy-Item $src $stage }
+          }
+
+          # Every DLL the binary needs at runtime, resolved through ldd.
+          $lddText = Get-Content "$env:RUNNER_TEMP\ldd.txt" -Raw
+          $dlls = [regex]::Matches($lddText, "/usr/bin/[^\s]+") |
+            ForEach-Object { $_.Value } | Sort-Object -Unique
+          foreach ($d in $dlls) {
+            $win = "$env:CYGWIN_ROOT" + ($d -replace "/", "\")
+            if (Test-Path $win) {
+              Copy-Item $win (Join-Path $stage "bin")
+            } else {
+              Write-Host "missing at build time: $d"
+            }
+          }
+          Write-Host "bundled: $($dlls -join ', ')"
+
+          @"
+          @echo off
+          rem st-rs for Windows (Cygwin build). Needs an X server: Cygwin/X,
+          rem VcXsrv or Xming. Set DISPLAY if it is not the default :0.
+          set "STDIR=%~dp0"
+          set "PATH=%STDIR%bin;%STDIR%;%PATH%"
+          if "%TERM%"=="" set "TERM=xterm-256color"
+          if "%DISPLAY%"=="" set "DISPLAY=:0"
+          start "" "%STDIR%st.exe" %*
+          "@ | Out-File -FilePath (Join-Path $stage "st.bat") -Encoding ascii
+
+          Copy-Item "$env:RUNNER_TEMP\ldd.txt" $stage
+          Copy-Item "$env:RUNNER_TEMP\smoke.txt" $stage
+
+          $zip = Join-Path $env:RUNNER_TEMP "st-rs-windows-x86_64-cygwin.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Write-Host ("artifact: {0} bytes" -f (Get-Item $zip).Length)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: st-rs-windows-x86_64-cygwin
+          path: |
+            ${{ runner.temp }}/st-rs-windows-x86_64-cygwin.zip
+            ${{ runner.temp }}/ldd.txt
+            ${{ runner.temp }}/smoke.txt
+          if-no-files-found: error
