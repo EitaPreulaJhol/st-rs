@@ -41,6 +41,9 @@ pub const DI_BS_SOLID: u32 = 0;
 pub const BI_RGB: u32 = 0;
 pub const DIB_RGB_COLORS: UINT = 0;
 pub const TRANSPARENT: i32 = 1;
+/// No `ExtTextOutW` options: backgrounds are painted separately (ETO_OPAQUE
+/// would overwrite them) and clipping is not needed.
+pub const ETO_NONE: UINT = 0;
 pub const TA_LEFT: UINT = 0;
 pub const TA_TOP: UINT = 0;
 pub const WM_DESTROY: UINT = 0x0002;

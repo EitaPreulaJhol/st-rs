@@ -181,6 +181,15 @@ fn dim(fg: u32, bg: u32) -> u32 {
     mix(16) << 16 | mix(8) << 8 | mix(0)
 }
 
+/// What a paint pass did, for tests and for tracking down GDI refusals.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaintStats {
+    /// Attribute runs that were drawn.
+    pub runs: usize,
+    /// Runs for which `ExtTextOutW` refused to draw.
+    pub failed: usize,
+}
+
 /// Paint `screen` into `back`, with an optional cursor cell.
 ///
 /// Runs of cells that share colours and style are drawn with one `ExtTextOutW`
@@ -192,7 +201,8 @@ pub fn paint(
     screen: &Screen,
     cursor: Option<(usize, usize)>,
     cursor_color: u32,
-) {
+) -> PaintStats {
+    let mut stats = PaintStats::default();
     let dc = back.dc();
     let cell_w = fonts.cell_width();
     let cell_h = fonts.cell_height();
@@ -239,7 +249,10 @@ pub fn paint(
             while end < screen.cols && cell.same_run(&screen.cell(end, row)) {
                 end += 1;
             }
-            draw_run(dc, fonts, screen, row, col, end, y, ascent);
+            stats.runs += 1;
+            if !draw_run(dc, fonts, screen, row, col, end, y, ascent) {
+                stats.failed += 1;
+            }
             col = end;
         }
     }
@@ -261,7 +274,7 @@ pub fn paint(
                     dc,
                     x,
                     y,
-                    sys::TRANSPARENT as u32,
+                    sys::ETO_NONE,
                     std::ptr::null(),
                     text.as_ptr(),
                     text.len() as u32,
@@ -270,6 +283,7 @@ pub fn paint(
             }
         }
     }
+    stats
 }
 
 /// Draw the glyphs of one run, plus its underline and strike-through rules.
@@ -283,10 +297,10 @@ fn draw_run(
     end: usize,
     y: i32,
     ascent: i32,
-) {
+) -> bool {
     let cell = screen.cell(start, row);
     if cell.rune == 0 && cell.flags & (UNDERLINE | STRIKE) == 0 {
-        return;
+        return true;
     }
     let (mut fg, _) = cell.colours();
     if cell.flags & DIM != 0 {
@@ -307,20 +321,20 @@ fn draw_run(
     }
 
     let cell_w = fonts.cell_width();
-    unsafe {
+    let drawn = unsafe {
         sys::SetTextColor(dc, sys::rgb_from_rgb24(fg));
         sys::SelectObject(dc, fonts.face(cell.style()));
         sys::ExtTextOutW(
             dc,
             start as i32 * cell_w,
             y,
-            sys::TRANSPARENT as u32,
+            sys::ETO_NONE,
             std::ptr::null(),
             text.as_ptr(),
             text.len() as u32,
             std::ptr::null(),
-        );
-    }
+        )
+    };
 
     let width = (end - start) as i32 * cell_w;
     let x = start as i32 * cell_w;
@@ -332,4 +346,5 @@ fn draw_run(
         let top = y + ascent - ascent / 3;
         fill(dc, x, top, x + width, top + 1, fg);
     }
+    drawn != 0
 }
