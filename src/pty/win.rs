@@ -57,6 +57,13 @@ const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 /// Console decode buffer: big enough that the reader thread rarely wakes up.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// What the reader thread reports.
+enum Event {
+    Data(Vec<u8>),
+    /// ReadFile failed with this Win32 error; the stream is over.
+    Failed(u32),
+}
+
 #[repr(C)]
 struct COORD {
     x: i16,
@@ -235,7 +242,12 @@ pub struct Pty {
     /// Our end of the console input pipe. `None` once the pty was hung up.
     input: Option<OwnedHandle>,
     /// Decoded output from the reader thread. Disconnected means EOF.
-    output: Receiver<Vec<u8>>,
+    output: Receiver<Event>,
+    /// The two pipe ends handed to the console host. It is documented to keep
+    /// them alive for the lifetime of the pseudoconsole; closing them as soon
+    /// as CreatePseudoConsole returns leaves the console without a stream.
+    #[allow(dead_code)] // kept alive on purpose, never read
+    console_ends: (OwnedHandle, OwnedHandle),
     /// Bytes of the last chunk that did not fit in the caller's buffer.
     pending: Vec<u8>,
     process: OwnedHandle,
@@ -274,9 +286,6 @@ impl Pty {
                 hr as u32
             )));
         }
-        drop(input_read);
-        drop(output_write);
-
         let (process, pid) = match spawn_child(hpcon, command_line) {
             Ok(v) => v,
             Err(e) => {
@@ -288,7 +297,7 @@ impl Pty {
         // The console host writes on its own schedule; a thread keeps the pipe
         // drained so the child never blocks on a full pipe while our message
         // loop is busy drawing.
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let (tx, rx) = mpsc::sync_channel::<Event>(256);
         let reader = thread::Builder::new()
             .name("conpty-reader".into())
             .spawn(move || read_loop(output_read, tx))?;
@@ -302,6 +311,7 @@ impl Pty {
             api,
             input: Some(input_write),
             output: rx,
+            console_ends: (input_read, output_write),
             pending: Vec::with_capacity(READ_CHUNK),
             process,
             pid,
@@ -330,7 +340,8 @@ impl Pty {
         match chunk {
             // Disconnected: the console host closed the pipe, which is EOF.
             None => Ok(0),
-            Some(v) => {
+            Some(Event::Failed(code)) => Err(io::Error::from_raw_os_error(code as i32)),
+            Some(Event::Data(v)) => {
                 self.pending = v;
                 Ok(take(&mut self.pending, buf))
             }
@@ -457,7 +468,7 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     }
 }
 
-fn read_loop(source: OwnedHandle, tx: SyncSender<Vec<u8>>) {
+fn read_loop(source: OwnedHandle, tx: SyncSender<Event>) {
     let handle = source.as_raw_handle() as HANDLE;
     let mut buf = vec![0u8; READ_CHUNK];
     loop {
@@ -477,11 +488,11 @@ fn read_loop(source: OwnedHandle, tx: SyncSender<Vec<u8>>) {
                 continue;
             }
             if ok == 0 && err != ERROR_BROKEN_PIPE {
-                let _ = tx.send(Vec::new());
+                let _ = tx.send(Event::Failed(err));
             }
             break;
         }
-        if tx.send(buf[..n as usize].to_vec()).is_err() {
+        if tx.send(Event::Data(buf[..n as usize].to_vec())).is_err() {
             break;
         }
     }

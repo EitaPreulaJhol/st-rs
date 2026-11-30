@@ -125,9 +125,8 @@ mod imp {
                 }
                 if Instant::now() >= deadline {
                     return Err(format!(
-                        "timed out after {:?} waiting for {needle:?}\n{}",
-                        within,
-                        self.tail()
+                        "timed out after {:?} waiting for {needle:?}, child status {:?}\n{}",
+                        within, self.pty.try_wait().ok().flatten(), self.tail()
                     ));
                 }
             }
