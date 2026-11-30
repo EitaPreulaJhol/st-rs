@@ -1,0 +1,31 @@
+# Native Windows build and tests.
+#
+# This workflow is independent of the Linux one: it builds the portable part of
+# the crate with MSVC and runs the Windows-only tests, so the port can regress
+# without the Linux job noticing and vice versa.
+#
+# The Cygwin build lives in the `windows-cygwin-build` branch; this branch only
+# carries the native port (ConPTY plus a Win32 frontend).
+
+name: windows-native
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "windows*"
+
+permissions:
+  contents: read
+
+jobs:
+  conpty:
+    name: conpty-pty
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: ConPTY smoke test
+        run: cargo run --release --locked --bin conpty_smoke
