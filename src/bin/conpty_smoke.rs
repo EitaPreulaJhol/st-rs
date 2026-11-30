@@ -44,7 +44,11 @@ mod imp {
         //    child is attached to the pseudoconsole at all, its output arrives.
         {
             let mut h = Harness::new(&format!("\"{shell}\" /c echo CONPTY-MARKER"), 80, 24)?;
-            println!("spawned a one-shot command inside a pseudoconsole");
+            println!(
+                "spawned a one-shot command inside a pseudoconsole, hPC {:x}, children: {}",
+                h.pty.handle() as usize,
+                child_processes()
+            );
             h.expect("CONPTY-MARKER", STARTUP)?;
             println!("one-shot output arrived");
             match h.pty.wait(Some(Duration::from_secs(30))) {
@@ -79,6 +83,61 @@ mod imp {
             Err(e) => return Err(format!("wait: {e}")),
         }
         Ok(())
+    }
+
+    /// Names of the processes whose parent is this one: a working pseudoconsole
+    /// has a conhost.exe among them.
+    fn child_processes() -> String {
+        type BOOL = i32;
+        type HANDLE = isize;
+        #[repr(C)]
+        struct PROCESSENTRY32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+        extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+            fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
+            fn Process32NextW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
+            fn CloseHandle(h: HANDLE) -> BOOL;
+        }
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        let me = std::process::id();
+        let mut found = Vec::new();
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == -1 {
+                return "<snapshot failed>".into();
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ok = Process32FirstW(snapshot, &mut entry);
+            while ok != 0 {
+                if entry.th32_parent_process_id == me {
+                    let end = entry
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.sz_exe_file.len());
+                    found.push(String::from_utf16_lossy(&entry.sz_exe_file[..end]));
+                }
+                ok = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        if found.is_empty() {
+            "<none>".to_string()
+        } else {
+            found.join(", ")
+        }
     }
 
     /// Where are we running? ConPTY needs a console host, and a session without

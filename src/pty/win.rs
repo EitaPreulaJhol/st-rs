@@ -430,6 +430,11 @@ impl Pty {
     pub fn pid(&self) -> u32 {
         self.pid
     }
+
+    /// The pseudoconsole handle, for diagnostics.
+    pub fn handle(&self) -> isize {
+        self.hpcon
+    }
 }
 
 impl Drop for Pty {
