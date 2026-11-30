@@ -65,17 +65,27 @@ mod imp {
             let line = format!("\"{shell}\" /c for /L %i in (1,1,50) do @echo FLOOD-%i");
             let mut h = Harness::new(&line, 80, 24)?;
             println!("flood probe: CreatePseudoConsole hr 0x{:08x}", h.pty.create_result() as u32);
-            let mut got = 0usize;
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut collected: Vec<u8> = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
             let mut buf = vec![0u8; 65536];
             while std::time::Instant::now() < deadline {
                 match h.pty.read(&mut buf, Some(Duration::from_millis(500))) {
                     Ok(0) => break,
-                    Ok(n) => got += n,
+                    Ok(n) => collected.extend_from_slice(&buf[..n]),
                     Err(_) => {}
                 }
             }
-            println!("flood probe: {got} bytes of console output");
+            println!("flood probe: {} bytes of console output", collected.len());
+            let head = &collected[..collected.len().min(96)];
+            println!("flood probe: first bytes {:02x?}", head);
+            println!(
+                "flood probe: as text {:?}",
+                String::from_utf8_lossy(head).escape_debug().to_string()
+            );
+            match h.pty.wait(Some(Duration::from_secs(5))) {
+                Ok(code) => println!("flood probe: child exit {code:?}"),
+                Err(e) => println!("flood probe: wait {e}"),
+            }
             h.pty.hangup();
         }
 
@@ -90,6 +100,21 @@ mod imp {
                 Ok(0) => println!("pipe self test: EOF"),
                 Ok(n) => println!("pipe self test: read {n} bytes, reader is sound"),
                 Err(e) => println!("pipe self test: {e}"),
+            }
+            h.pty.hangup();
+        }
+
+        // 0c. Does console input reach the child? Ask the shell to create a
+        //     file; that only happens if what we write is delivered.
+        {
+            let probe = r"C:\Windows\Temp\conpty-input.txt";
+            let _ = std::fs::remove_file(probe);
+            let mut h = Harness::new(&format!("\"{shell}\" /Q /K"), 80, 24)?;
+            h.write(&format!("echo INPUT-OK> {probe}\r\n"))?;
+            std::thread::sleep(Duration::from_secs(5));
+            match std::fs::read_to_string(probe) {
+                Ok(text) => println!("input probe: file says {:?}", text.trim()),
+                Err(e) => println!("input probe: {e}"),
             }
             h.pty.hangup();
         }
