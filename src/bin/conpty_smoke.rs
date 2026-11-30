@@ -59,6 +59,21 @@ mod imp {
             h.pty.hangup();
         }
 
+        // 1a. Is our own side of the pipes sound? Put a marker into the
+        //     console's output end and see whether the reader delivers it.
+        {
+            let mut h = Harness::new(&format!("\"{shell}\" /Q /K"), 80, 24)?;
+            h.pty
+                .pipe_self_test()
+                .map_err(|e| format!("self test write: {e}"))?;
+            match h.pty.read(&mut vec![0u8; 4096], Some(Duration::from_secs(5))) {
+                Ok(0) => println!("pipe self test: EOF"),
+                Ok(n) => println!("pipe self test: read {n} bytes, reader is sound"),
+                Err(e) => println!("pipe self test: {e}"),
+            }
+            h.pty.hangup();
+        }
+
         // 1. Which setup the pseudoconsole accepts? Each variant runs a
         //    one-shot command, so the answer does not depend on whether an
         //    interactive shell stays alive.

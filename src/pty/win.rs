@@ -462,6 +462,25 @@ impl Pty {
     pub fn handle(&self) -> isize {
         self.hpcon
     }
+
+    /// Write a marker into the console's own output pipe end and let the reader
+    /// thread pick it up. If the marker comes back, the pipe and the reader are
+    /// sound and anything missing has to come from the console host.
+    #[doc(hidden)]
+    pub fn pipe_self_test(&mut self) -> io::Result<()> {
+        let mut written: DWORD = 0;
+        let marker = b"SELFTEST\r\n";
+        cvt(unsafe {
+            WriteFile(
+                self.console_ends.1.as_raw_handle() as HANDLE,
+                marker.as_ptr() as *const c_void,
+                marker.len() as DWORD,
+                &mut written,
+                ptr::null_mut(),
+            )
+        })?;
+        Ok(())
+    }
 }
 
 impl Drop for Pty {
