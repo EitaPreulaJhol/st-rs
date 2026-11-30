@@ -40,6 +40,25 @@ mod imp {
         let shell = std::env::var("COMSPEC")
             .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
 
+        // 0. Does the child get a console at all? Ask it to dump MODE CON to a
+        //    file: that answer does not travel through the pty's output pipe.
+        {
+            let probe = r"C:\Windows\Temp\conpty-probe.txt";
+            let _ = std::fs::remove_file(probe);
+            let mut h = Harness::new(
+                &format!("\"{shell}\" /c mode con > {probe} 2>&1"),
+                80,
+                24,
+            )?;
+            let status = h.pty.wait(Some(Duration::from_secs(30)));
+            println!("console probe: child status {status:?}");
+            match std::fs::read_to_string(probe) {
+                Ok(text) => println!("console probe file:\n{}", text.trim()),
+                Err(e) => println!("console probe file: {e}"),
+            }
+            h.pty.hangup();
+        }
+
         // 1. Which setup the pseudoconsole accepts? Each variant runs a
         //    one-shot command, so the answer does not depend on whether an
         //    interactive shell stays alive.
@@ -213,7 +232,7 @@ mod imp {
         let mut sid: u32 = 0;
         let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
         let window = unsafe { GetConsoleWindow() };
-        let stdout = unsafe { GetStdHandle(1) };
+        let stdout = unsafe { GetStdHandle(-11i32 as u32) };
         let mut in_job: BOOL = 0;
         unsafe { IsProcessInJob(-1isize, 0, &mut in_job) };
         let mut ui: u32 = 0;
