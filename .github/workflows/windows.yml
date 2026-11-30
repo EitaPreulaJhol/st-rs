@@ -116,31 +116,23 @@ jobs:
             if (Test-Path $src) { Copy-Item $src $stage }
           }
 
-          # Bundle every Cygwin DLL the binary loads. The ldd output gives
-          # "/usr/bin/<name>"; the Windows side of the installation is
-          # <root>/usr/bin/<name>, and forward slashes are accepted here.
-          $lddText = Get-Content "$env:RUNNER_TEMP\ldd.txt" -Raw
-          $names = [regex]::Matches($lddText, "/usr/bin/([^\s]+)") |
-            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-          Write-Host "runtime libraries: $($names -join ', ')"
+          # Bundle every Cygwin DLL the binary loads. Resolve and copy them
+          # from inside Cygwin: the paths ldd reports are Cygwin paths, and
+          # asking bash to copy them avoids translating them by hand.
+          $ws = & "$env:CYGWIN_ROOT\bin\cygpath.exe" -u $env:GITHUB_WORKSPACE
+          $stageU = & "$env:CYGWIN_ROOT\bin\cygpath.exe" -u $stage
+          $copy = "cd '$ws' && ldd target/release/st.exe | " +
+                  "grep -o '/usr/bin/[^ ]*' | sort -u | " +
+                  "xargs -r -I{} cp -L -v {} '$stageU/bin/' 2>&1"
+          & "$env:CYGWIN_ROOT\bin\bash.exe" -lc $copy
 
-          $copied = 0
-          foreach ($n in $names) {
-            $src = "$env:CYGWIN_ROOT/usr/bin/$n"
-            if (Test-Path -LiteralPath $src) {
-              Copy-Item -LiteralPath $src -Destination $binDir
-              $copied++
-            } else {
-              Write-Host "not found, left out: $src"
-            }
-          }
-          Write-Host "bundled $copied of $($names.Count) libraries"
-          if ($copied -lt 2) {
+          $bundled = Get-ChildItem $binDir
+          Write-Host ("bundled {0} runtime libraries: {1}" -f `
+            $bundled.Count, (($bundled | ForEach-Object { $_.Name }) -join ", "))
+          if ($bundled.Count -lt 5) {
             Write-Host "--- layout of the Cygwin installation ---"
-            Get-ChildItem "$env:CYGWIN_ROOT" | Select-Object Mode, Name | Format-Table | Out-String | Write-Host
-            Get-ChildItem "$env:CYGWIN_ROOT/usr/bin" -Filter "cyg*" |
-              Select-Object -First 10 Name | Format-Table | Out-String | Write-Host
-            throw "the runtime libraries could not be found in the Cygwin installation"
+            & "$env:CYGWIN_ROOT\bin\bash.exe" -lc "ls -ld /bin /usr/bin /usr/lib; ls /bin | head -20"
+            throw "the runtime libraries were not bundled"
           }
 
           $bat = @(
