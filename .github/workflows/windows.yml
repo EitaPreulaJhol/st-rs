@@ -106,46 +106,91 @@ jobs:
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP "st-rs-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin") | Out-Null
+          $binDir = Join-Path $stage "bin"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
-          $bin = "$env:GITHUB_WORKSPACE\target\release\st.exe"
-          Copy-Item $bin $stage
+          Copy-Item "$env:GITHUB_WORKSPACE\target\release\st.exe" $stage
           foreach ($f in @("st.info", "st.1", "LICENSE", "README.md")) {
             $src = Join-Path $env:GITHUB_WORKSPACE $f
             if (Test-Path $src) { Copy-Item $src $stage }
           }
 
-          # Every DLL the binary needs at runtime, resolved through ldd.
+          # Bundle every Cygwin DLL the binary loads. The ldd output gives
+          # "/usr/bin/<name>"; the Windows side of the installation is
+          # <root>/usr/bin/<name>, and forward slashes are accepted here.
           $lddText = Get-Content "$env:RUNNER_TEMP\ldd.txt" -Raw
-          $dlls = [regex]::Matches($lddText, "/usr/bin/[^\s]+") |
-            ForEach-Object { $_.Value } | Sort-Object -Unique
-          foreach ($d in $dlls) {
-            $win = "$env:CYGWIN_ROOT" + ($d -replace "/", "\")
-            if (Test-Path $win) {
-              Copy-Item $win (Join-Path $stage "bin")
+          $names = [regex]::Matches($lddText, "/usr/bin/([^\s]+)") |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          Write-Host "runtime libraries: $($names -join ', ')"
+
+          $copied = 0
+          foreach ($n in $names) {
+            $src = "$env:CYGWIN_ROOT/usr/bin/$n"
+            if (Test-Path -LiteralPath $src) {
+              Copy-Item -LiteralPath $src -Destination $binDir
+              $copied++
             } else {
-              Write-Host "missing at build time: $d"
+              Write-Host "not found, left out: $src"
             }
           }
-          Write-Host "bundled: $($dlls -join ', ')"
+          Write-Host "bundled $copied of $($names.Count) libraries"
+          if ($copied -lt 2) {
+            Write-Host "--- layout of the Cygwin installation ---"
+            Get-ChildItem "$env:CYGWIN_ROOT" | Select-Object Mode, Name | Format-Table | Out-String | Write-Host
+            Get-ChildItem "$env:CYGWIN_ROOT/usr/bin" -Filter "cyg*" |
+              Select-Object -First 10 Name | Format-Table | Out-String | Write-Host
+            throw "the runtime libraries could not be found in the Cygwin installation"
+          }
 
-          @"
-          @echo off
-          rem st-rs for Windows (Cygwin build). Needs an X server: Cygwin/X,
-          rem VcXsrv or Xming. Set DISPLAY if it is not the default :0.
-          set "STDIR=%~dp0"
-          set "PATH=%STDIR%bin;%STDIR%;%PATH%"
-          if "%TERM%"=="" set "TERM=xterm-256color"
-          if "%DISPLAY%"=="" set "DISPLAY=:0"
-          start "" "%STDIR%st.exe" %*
-          "@ | Out-File -FilePath (Join-Path $stage "st.bat") -Encoding ascii
+          $bat = @(
+            "@echo off",
+            "rem st-rs for Windows (Cygwin build).",
+            "rem Needs an X server: Cygwin/X, VcXsrv or Xming.",
+            "rem Set DISPLAY first if it is not the default :0.",
+            'set "STDIR=%~dp0"',
+            'set "PATH=%STDIR%bin;%STDIR%;%PATH%"',
+            'if "%TERM%"=="" set "TERM=xterm-256color"',
+            'if "%DISPLAY%"=="" set "DISPLAY=:0"',
+            'start "" "%STDIR%st.exe" %*'
+          ) -join "`r`n"
+          Set-Content -Path (Join-Path $stage "st.bat") -Value $bat -Encoding ascii
+
+          $readme = @(
+            "st-rs for Windows (Cygwin build)",
+            "",
+            "st is an X11 terminal emulator. This build is produced by the",
+            "ci/windows.yml workflow with Cygwin, because st needs fork(2) and a",
+            "POSIX pty, which the Windows runtime does not provide.",
+            "",
+            "Requirements",
+            "  * an X server for Windows: Cygwin/X, VcXsrv or Xming",
+            "  * a Cygwin installation for the shell and the terminfo database",
+            "    (bash, terminfo; https://cygwin.com/install.html)",
+            "",
+            "Usage",
+            "  Start the X server, then run st.bat (or st.exe directly).",
+            "  The DLLs the binary loads are bundled in bin\.",
+            "  Set DISPLAY if the server is not on :0.",
+            "",
+            "Limitations",
+            "  * the Windows port inherits the Cygwin runtime, so the process",
+            "    tree and the pty live inside Cygwin, not in Windows ConPTY",
+            "  * cmd.exe, PowerShell and other native Windows programs work as",
+            "    shell children, but they are not Console API aware",
+            "",
+            "Reports from the build: ldd.txt (runtime libraries), smoke.txt",
+            "(startup under Xvfb, which must exit with status 0)."
+          ) -join "`r`n"
+          Set-Content -Path (Join-Path $stage "README-WINDOWS.txt") -Value $readme -Encoding ascii
 
           Copy-Item "$env:RUNNER_TEMP\ldd.txt" $stage
           Copy-Item "$env:RUNNER_TEMP\smoke.txt" $stage
 
           $zip = Join-Path $env:RUNNER_TEMP "st-rs-windows-x86_64-cygwin.zip"
           Compress-Archive -Path $stage -DestinationPath $zip -Force
-          Write-Host ("artifact: {0} bytes" -f (Get-Item $zip).Length)
+          Write-Host ("artifact: {0} bytes, bin/ entries: {1}" -f `
+            (Get-Item $zip).Length, (Get-ChildItem $binDir).Count)
 
       - uses: actions/upload-artifact@v4
         with:
