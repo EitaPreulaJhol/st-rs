@@ -93,7 +93,7 @@ fn errno_message(e: i32) -> String {
 }
 
 fn last_errno_message() -> String {
-    errno_message(unsafe { *libc::__errno_location() })
+    errno_message(unsafe { *crate::ffi::errno_ptr() })
 }
 
 fn cstring_opt(v: Option<&CString>) -> CString {
@@ -3178,7 +3178,7 @@ impl App {
                 )
             };
             if rc < 0 {
-                let e = unsafe { *libc::__errno_location() };
+                let e = unsafe { *crate::ffi::errno_ptr() };
                 if e == libc::EINTR {
                     continue;
                 }

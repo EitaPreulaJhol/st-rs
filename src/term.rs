@@ -34,7 +34,7 @@ pub unsafe fn xwrite(fd: i32, s: &[u8]) -> isize {
 }
 
 fn read_errno() -> i32 {
-    unsafe { *libc::__errno_location() }
+    unsafe { *crate::ffi::errno_ptr() }
 }
 
 fn errno_message(e: i32) -> String {
@@ -897,7 +897,7 @@ impl App {
     /// Replace the process with the configured shell/command.  Never returns.
     fn execsh(&mut self, cmd: &str, args: Option<&[CString]>) -> ! {
         unsafe {
-            *libc::__errno_location() = 0;
+            *crate::ffi::errno_ptr() = 0;
             let pw = libc::getpwuid(libc::getuid());
             if pw.is_null() {
                 if read_errno() != 0 {
@@ -1058,7 +1058,7 @@ impl App {
                 libc::dup2(s, 0);
                 libc::dup2(s, 1);
                 libc::dup2(s, 2);
-                if libc::ioctl(s, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                if libc::ioctl(s, libc::TIOCSCTTY as _, 0) < 0 {
                     die(&format!(
                         "ioctl TIOCSCTTY failed: {}\n",
                         last_errno_message()
@@ -1209,7 +1209,7 @@ impl App {
         let rc = unsafe {
             libc::ioctl(
                 CMDFD.load(Ordering::Relaxed),
-                libc::TIOCSWINSZ as libc::c_ulong,
+                libc::TIOCSWINSZ as _,
                 &w,
             )
         };

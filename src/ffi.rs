@@ -125,3 +125,24 @@ extern "C" {
         client_data: XPointer,
     ) -> c_int;
 }
+
+// ---------------------------------------------------------------------------
+// platform glue
+// ---------------------------------------------------------------------------
+
+// `errno` is exposed under different names: `__errno_location` on glibc and
+// most Unix systems, but `__errno` on the BSD-family (which Cygwin follows).
+// Everything else in this program only reads and clears it, so a pointer
+// accessor is enough.
+
+/// Address of the calling thread's `errno`.
+#[cfg(not(target_os = "cygwin"))]
+pub fn errno_ptr() -> *mut c_int {
+    unsafe { libc::__errno_location() }
+}
+
+/// Address of the calling thread's `errno`.
+#[cfg(target_os = "cygwin")]
+pub fn errno_ptr() -> *mut c_int {
+    unsafe { libc::__errno() }
+}
