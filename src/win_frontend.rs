@@ -954,8 +954,8 @@ impl App {
         self.mouse(&m);
         if self.ww.selftest.is_some() {
             println!(
-                "selftest:   selection mode {} ob ({}, {}) oe ({}, {}) buttons {}",
-                self.sel.mode, self.sel.ob.x, self.sel.ob.y, self.sel.oe.x, self.sel.oe.y, self.buttons
+                "selftest:   selection mode {} from ({}, {}) to ({}, {})",
+                self.sel.mode, self.sel.ob.x, self.sel.ob.y, self.sel.oe.x, self.sel.oe.y
             );
         }
         if kind != Kind::Press {
