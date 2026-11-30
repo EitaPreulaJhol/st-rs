@@ -110,9 +110,9 @@ mod imp {
     }
 
     impl Harness {
-        fn new(command: &str, cols: u16, rows: u16) -> Result<Harness, String> {
-            let pty = Pty::spawn(&format!("\"{command}\" /Q /K"), cols, rows)
-                .map_err(|e| format!("spawn: {e}"))?;
+        fn new(command_line: &str, cols: u16, rows: u16) -> Result<Harness, String> {
+            let pty = Pty::spawn(command_line, cols, rows)
+                .map_err(|e| format!("spawn {command_line:?}: {e}"))?;
             Ok(Harness {
                 pty,
                 seen: String::new(),
