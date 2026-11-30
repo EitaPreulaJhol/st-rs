@@ -8,3 +8,6 @@
 //! only builds on Unix, so this crate must not depend on it.
 
 pub mod pty;
+
+#[cfg(windows)]
+pub mod win;

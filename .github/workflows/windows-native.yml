@@ -29,3 +29,20 @@ jobs:
 
       - name: ConPTY smoke test
         run: cargo run --release --locked --bin conpty_smoke
+
+  render:
+    name: gdi-render
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Paint a frame into a DIB and save it
+        run: cargo run --release --locked --bin win_render_probe -- win-render.png
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-render
+          path: win-render.png
+          if-no-files-found: error
