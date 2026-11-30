@@ -184,21 +184,68 @@ mod imp {
     /// an interactive window station is a common reason for a silent pty.
     fn report_environment() {
         type BOOL = i32;
+        type HANDLE = isize;
+        #[repr(C)]
+        struct BasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
         extern "system" {
             fn ProcessIdToSessionId(pid: u32, sid: *mut u32) -> BOOL;
             fn GetConsoleWindow() -> isize;
             fn GetStdHandle(which: u32) -> isize;
+            fn IsProcessInJob(process: HANDLE, job: HANDLE, result: *mut BOOL) -> BOOL;
+            fn QueryInformationJobObject(
+                job: HANDLE,
+                class: i32,
+                info: *mut std::ffi::c_void,
+                len: u32,
+                ret: *mut u32,
+            ) -> BOOL;
         }
         let mut sid: u32 = 0;
         let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
         let window = unsafe { GetConsoleWindow() };
         let stdout = unsafe { GetStdHandle(1) };
+        let mut in_job: BOOL = 0;
+        unsafe { IsProcessInJob(-1isize, 0, &mut in_job) };
+        let mut ui: u32 = 0;
+        let ui_ok = unsafe {
+            QueryInformationJobObject(0, 4, &mut ui as *mut u32 as *mut std::ffi::c_void, 4, std::ptr::null_mut())
+        };
+        let mut basic: BasicLimitInformation = unsafe { std::mem::zeroed() };
+        let basic_ok = unsafe {
+            QueryInformationJobObject(
+                0,
+                2,
+                &mut basic as *mut BasicLimitInformation as *mut std::ffi::c_void,
+                std::mem::size_of::<BasicLimitInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
         println!(
             "environment: session {} (known: {}), console window {:x}, stdout handle {:x}",
             sid,
             ok != 0,
             window as usize,
             stdout as usize
+        );
+        println!(
+            "job object: in job {}, ui restrictions {} (0x{:x}, ui limits: handles={}, desktop={}), limit flags 0x{:x} (known {})",
+            in_job,
+            ui_ok,
+            ui,
+            ui & 0x10 != 0,
+            ui & 0x40 != 0,
+            basic.limit_flags,
+            basic_ok
         );
     }
 
