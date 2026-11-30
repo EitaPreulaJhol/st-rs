@@ -59,6 +59,26 @@ mod imp {
             h.pty.hangup();
         }
 
+        // 0b. Does console output from the child reach us at all? Drive a
+        //     child that writes many lines straight to the console.
+        {
+            let line = format!("\"{shell}\" /c for /L %i in (1,1,50) do @echo FLOOD-%i");
+            let mut h = Harness::new(&line, 80, 24)?;
+            println!("flood probe: CreatePseudoConsole hr 0x{:08x}", h.pty.create_result() as u32);
+            let mut got = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut buf = vec![0u8; 65536];
+            while std::time::Instant::now() < deadline {
+                match h.pty.read(&mut buf, Some(Duration::from_millis(500))) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(_) => {}
+                }
+            }
+            println!("flood probe: {got} bytes of console output");
+            h.pty.hangup();
+        }
+
         // 1a. Is our own side of the pipes sound? Put a marker into the
         //     console's output end and see whether the reader delivers it.
         {

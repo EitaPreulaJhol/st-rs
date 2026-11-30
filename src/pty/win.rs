@@ -268,6 +268,8 @@ pub struct Pty {
     pending: Vec<u8>,
     process: OwnedHandle,
     pid: u32,
+    /// HRESULT returned by CreatePseudoConsole, for diagnostics.
+    create_hr: i32,
     status: Option<i32>,
 }
 
@@ -342,6 +344,7 @@ impl Pty {
             pending: Vec::with_capacity(READ_CHUNK),
             process,
             pid,
+            create_hr: hr,
             status: None,
         })
     }
@@ -461,6 +464,11 @@ impl Pty {
     /// The pseudoconsole handle, for diagnostics.
     pub fn handle(&self) -> isize {
         self.hpcon
+    }
+
+    /// What CreatePseudoConsole returned, for diagnostics.
+    pub fn create_result(&self) -> i32 {
+        self.create_hr
     }
 
     /// Write a marker into the console's own output pipe end and let the reader
