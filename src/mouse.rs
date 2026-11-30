@@ -18,7 +18,7 @@ use crate::config;
 use crate::keysym::*;
 
 /// What produced the event.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Press,
     Release,
