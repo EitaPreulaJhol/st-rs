@@ -445,6 +445,8 @@ unsafe extern "system" fn wndproc(
                 let (cols, rows) = app.ww.compute_grid(width, height);
                 app.win.w = width;
                 app.win.h = height;
+                app.win.tw = cols * app.win.cw;
+                app.win.th = rows * app.win.ch;
                 app.tresize(cols, rows);
                 app.ttyresize(cols * app.win.cw, rows * app.win.ch);
                 app.tfulldirt();
@@ -668,6 +670,8 @@ impl App {
 
         self.win.w = width;
         self.win.h = height;
+        self.win.tw = cols * cw;
+        self.win.th = rows * ch;
         self.xloadcols();
         self.win.mode |= MODE_VISIBLE | MODE_FOCUSED;
 
@@ -1221,6 +1225,8 @@ impl App {
         let height = rows * self.win.ch + 2 * config::BORDERPX;
         self.win.w = width;
         self.win.h = height;
+        self.win.tw = cols * self.win.cw;
+        self.win.th = rows * self.win.ch;
         if let Some(back) = self.ww.back.as_mut() {
             let _ = back.resize(width, height);
         } else if let Ok(d) = Dib::new(width, height) {
