@@ -35,38 +35,72 @@ mod imp {
     const COMMAND: Duration = Duration::from_secs(60);
 
     pub fn run() -> Result<(), String> {
+        report_environment();
+
         let shell = std::env::var("COMSPEC")
             .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
-        let mut harness = Harness::new(&shell, 80, 24)?;
-        println!("spawned {} inside a pseudoconsole, pid {}", shell, harness.pty.pid());
 
-        // 1. Output flows, and the shell executes what we write.
+        // 1. A one-shot command isolates the pty from any interactivity: if the
+        //    child is attached to the pseudoconsole at all, its output arrives.
+        {
+            let mut h = Harness::new(&format!("\"{shell}\" /c echo CONPTY-MARKER"), 80, 24)?;
+            println!("spawned a one-shot command inside a pseudoconsole");
+            h.expect("CONPTY-MARKER", STARTUP)?;
+            println!("one-shot output arrived");
+            match h.pty.wait(Some(Duration::from_secs(30))) {
+                Ok(Some(0)) => println!("the one-shot child exited cleanly"),
+                Ok(Some(code)) => return Err(format!("the one-shot child exited with {code}")),
+                Ok(None) => return Err("the one-shot child did not exit".into()),
+                Err(e) => return Err(format!("wait: {e}")),
+            }
+        }
+
+        // 2. An interactive shell exercises input, the initial geometry and
+        //    ResizePseudoConsole the way the terminal frontend will.
+        let mut harness = Harness::new(&format!("\"{shell}\" /Q /K"), 80, 24)?;
+        println!("spawned {shell} inside a pseudoconsole, pid {}", harness.pty.pid());
+
         harness.write("echo CONPTY-MARKER\r\n")?;
         harness.expect("CONPTY-MARKER", STARTUP)?;
         println!("output pipe and console input work");
 
-        // 2. The child sees the initial geometry through the console.
         harness.console_width(80, COMMAND)?;
         println!("initial size reported as 80 columns");
 
-        // 3. ResizePseudoConsole is visible to the child.
         harness.pty.resize(100, 40).map_err(|e| format!("resize: {e}"))?;
         harness.console_width(100, COMMAND)?;
         println!("resize propagated to 100 columns");
 
-        // 4. The child terminates when it is asked to.
         harness.write("exit\r\n")?;
         match harness.pty.wait(Some(Duration::from_secs(30))) {
-            Ok(Some(code)) => {
-                if code != 0 {
-                    return Err(format!("the shell exited with status {code}"));
-                }
-                println!("the shell exited cleanly");
-            }
+            Ok(Some(0)) => println!("the shell exited cleanly"),
+            Ok(Some(code)) => return Err(format!("the shell exited with status {code}")),
             Ok(None) => return Err("the shell did not exit within 30 seconds".into()),
             Err(e) => return Err(format!("wait: {e}")),
         }
         Ok(())
+    }
+
+    /// Where are we running? ConPTY needs a console host, and a session without
+    /// an interactive window station is a common reason for a silent pty.
+    fn report_environment() {
+        type BOOL = i32;
+        extern "system" {
+            fn ProcessIdToSessionId(pid: u32, sid: *mut u32) -> BOOL;
+            fn GetConsoleWindow() -> isize;
+            fn GetStdHandle(which: u32) -> isize;
+        }
+        let mut sid: u32 = 0;
+        let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
+        let window = unsafe { GetConsoleWindow() };
+        let stdout = unsafe { GetStdHandle(1) };
+        println!(
+            "environment: session {} (known: {}), console window {:x}, stdout handle {:x}",
+            sid,
+            ok != 0,
+            window as usize,
+            stdout as usize
+        );
     }
 
     struct Harness {
