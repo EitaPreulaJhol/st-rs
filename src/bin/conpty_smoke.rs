@@ -1,0 +1,180 @@
+//! Native Windows smoke test for the ConPTY backend.
+//!
+//! It starts a console through `CreatePseudoConsole`, drives it like a terminal
+//! would, and checks three properties that matter for the port:
+//!
+//! 1. the output really is a VT stream we can read (the child's `echo` comes
+//!    back on the output pipe),
+//! 2. input written to the pty reaches the child (the shell runs our command),
+//! 3. `ResizePseudoConsole` reaches the child (the console reports the new
+//!    width).
+//!
+//! Run it on Windows with `cargo run --bin conpty_smoke`. No Cygwin, no X
+//! server, no extra crates.
+
+#[cfg(windows)]
+fn main() {
+    if let Err(e) = imp::run() {
+        eprintln!("conpty_smoke: FAIL: {e}");
+        std::process::exit(1);
+    }
+    println!("conpty_smoke: PASS");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("conpty_smoke: skipped, this test only runs on Windows");
+}
+
+#[cfg(windows)]
+mod imp {
+    use st::pty::Pty;
+    use std::time::{Duration, Instant};
+
+    const STARTUP: Duration = Duration::from_secs(30);
+    const COMMAND: Duration = Duration::from_secs(60);
+
+    pub fn run() -> Result<(), String> {
+        let shell = std::env::var("COMSPEC")
+            .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let mut harness = Harness::new(&shell, 80, 24)?;
+        println!("spawned {} inside a pseudoconsole, pid {}", shell, harness.pty.pid());
+
+        // 1. Output flows, and the shell executes what we write.
+        harness.write("echo CONPTY-MARKER\r\n")?;
+        harness.expect("CONPTY-MARKER", STARTUP)?;
+        println!("output pipe and console input work");
+
+        // 2. The child sees the initial geometry through the console.
+        harness.console_width(80, COMMAND)?;
+        println!("initial size reported as 80 columns");
+
+        // 3. ResizePseudoConsole is visible to the child.
+        harness.pty.resize(100, 40).map_err(|e| format!("resize: {e}"))?;
+        harness.console_width(100, COMMAND)?;
+        println!("resize propagated to 100 columns");
+
+        // 4. The child terminates when it is asked to.
+        harness.write("exit\r\n")?;
+        match harness.pty.wait(Some(Duration::from_secs(30))) {
+            Ok(Some(code)) => {
+                if code != 0 {
+                    return Err(format!("the shell exited with status {code}"));
+                }
+                println!("the shell exited cleanly");
+            }
+            Ok(None) => return Err("the shell did not exit within 30 seconds".into()),
+            Err(e) => return Err(format!("wait: {e}")),
+        }
+        Ok(())
+    }
+
+    struct Harness {
+        pty: Pty,
+        /// Stripped text received so far, so expectations can look back.
+        seen: String,
+    }
+
+    impl Harness {
+        fn new(command: &str, cols: u16, rows: u16) -> Result<Harness, String> {
+            let pty = Pty::spawn(&format!("\"{command}\" /Q /K"), cols, rows)
+                .map_err(|e| format!("spawn: {e}"))?;
+            Ok(Harness {
+                pty,
+                seen: String::new(),
+            })
+        }
+
+        fn write(&mut self, s: &str) -> Result<(), String> {
+            let bytes = s.as_bytes();
+            let mut done = 0;
+            while done < bytes.len() {
+                let n = self
+                    .pty
+                    .write(&bytes[done..])
+                    .map_err(|e| format!("write: {e}"))?;
+                if n == 0 {
+                    return Err("write: the pty accepted no bytes".into());
+                }
+                done += n;
+            }
+            Ok(())
+        }
+
+        /// Ask the console for its width and wait until it reports `cols`.
+        fn console_width(&mut self, cols: u16, within: Duration) -> Result<(), String> {
+            self.write("powershell -NoProfile -Command \"'W=' + [Console]::WindowWidth\"\r\n")?;
+            self.expect(&format!("W={cols}"), within)
+        }
+
+        fn expect(&mut self, needle: &str, within: Duration) -> Result<(), String> {
+            let deadline = Instant::now() + within;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match self.pty.read(&mut buf, Some(Duration::from_millis(200))) {
+                    Ok(0) => return Err(format!("EOF while waiting for {needle:?}\n{}", self.tail())),
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        self.seen.push_str(&strip_ansi(&text));
+                        if self.seen.contains(needle) {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e}")),
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out after {:?} waiting for {needle:?}\n{}",
+                        within,
+                        self.tail()
+                    ));
+                }
+            }
+        }
+
+        fn tail(&self) -> String {
+            let start = self.seen.len().saturating_sub(800);
+            format!("--- console output (tail) ---\n{}", &self.seen[start..])
+        }
+    }
+
+    /// Drop the escape sequences the console host emits, keeping the text.
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {}
+                '\x1b' => match chars.next() {
+                    // CSI: escape, parameters, one final byte in @..~
+                    Some('[') => {
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    // OSC: escape, string, terminated by BEL or ST
+                    Some(']') => {
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' {
+                                if chars.peek() == Some(&'\\') {
+                                    chars.next();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    // Any other escape takes exactly one more character.
+                    _ => {}
+                },
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+}

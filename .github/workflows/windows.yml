@@ -22,6 +22,20 @@ permissions:
   contents: read
 
 jobs:
+  # The native job proves the ConPTY backend works on Windows without any
+  # compatibility layer: a plain MSVC build of the library plus the smoke test
+  # that drives a real pseudoconsole.
+  native:
+    name: windows-x86_64 (native, no Cygwin)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: ConPTY smoke test
+        run: cargo run --release --locked --bin conpty_smoke
+
   build:
     name: windows-x86_64 (cygwin)
     runs-on: windows-latest

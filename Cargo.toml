@@ -12,9 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
-x11 = { version = "2.21", default-features = false, features = ["xlib", "xft", "xrender"] }
 png = "0.18"
 flate2 = "1"
+
+# The X11 frontend only builds on Unix. Keeping it target-specific lets the
+# Windows build pull in just the portable library (see src/lib.rs) instead of
+# failing in x11-rs' pkg-config probe.
+[target.'cfg(unix)'.dependencies]
+x11 = { version = "2.21", default-features = false, features = ["xlib", "xft", "xrender"] }
 
 [profile.release]
 opt-level = 3
