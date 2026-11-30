@@ -232,6 +232,22 @@ fn wide(s: &str) -> Vec<u16> {
 // Pty
 // ---------------------------------------------------------------------------
 
+/// Knobs that decide how the pipes and the pseudoconsole attribute are set up.
+///
+/// They exist to pin down, in one CI run, which combination the Windows
+/// pseudoconsole actually accepts; `spawn` uses the documented one.  Remove
+/// once the smoke test passes.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub struct SpawnConfig {
+    /// Create the pipe handles as inheritable.
+    pub inheritable_pipes: bool,
+    /// Pass a pointer to the HPCON instead of the HPCON itself.
+    pub hpc_as_pointer: bool,
+    /// Pass bInheritHandles = TRUE to CreateProcessW.
+    pub inherit_handles: bool,
+}
+
 /// A pseudoconsole and the process attached to it.
 ///
 /// Bytes written with [`Pty::write`] reach the child as console input; bytes it
@@ -259,6 +275,17 @@ impl Pty {
     /// Start `command_line` (a Windows command line, run through the shell
     /// rules of `CreateProcessW`) inside a new pseudoconsole.
     pub fn spawn(command_line: &str, cols: u16, rows: u16) -> io::Result<Pty> {
+        Pty::spawn_with(command_line, cols, rows, SpawnConfig::default())
+    }
+
+    /// See [`SpawnConfig`].
+    #[doc(hidden)]
+    pub fn spawn_with(
+        command_line: &str,
+        cols: u16,
+        rows: u16,
+        cfg: SpawnConfig,
+    ) -> io::Result<Pty> {
         let api = api()?;
         let size = COORD {
             x: cols.max(1) as i16,
@@ -267,8 +294,8 @@ impl Pty {
 
         // The console host takes ownership of the read end of the input pipe
         // and the write end of the output pipe.
-        let (input_read, input_write) = pipe()?;
-        let (output_read, output_write) = pipe()?;
+        let (input_read, input_write) = pipe(cfg.inheritable_pipes)?;
+        let (output_read, output_write) = pipe(cfg.inheritable_pipes)?;
 
         let mut hpcon: HPCON = 0;
         let hr = unsafe {
@@ -286,7 +313,7 @@ impl Pty {
                 hr as u32
             )));
         }
-        let (process, pid) = match spawn_child(hpcon, command_line) {
+        let (process, pid) = match spawn_child(hpcon, command_line, cfg) {
             Ok(v) => v,
             Err(e) => {
                 unsafe { (api.close)(hpcon) };
@@ -459,12 +486,27 @@ fn take(pending: &mut Vec<u8>, out: &mut [u8]) -> usize {
     n
 }
 
-fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+#[repr(C)]
+struct SECURITY_ATTRIBUTES {
+    n_length: DWORD,
+    lp_security_descriptor: *mut c_void,
+    b_inherit_handle: BOOL,
+}
+
+fn pipe(inheritable: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let mut read: HANDLE = 0;
     let mut write: HANDLE = 0;
-    // No SECURITY_ATTRIBUTES: the handles stay private to this process, and the
-    // pseudoconsole attribute is what gives the child its console.
-    cvt(unsafe { CreatePipe(&mut read, &mut write, ptr::null_mut(), 0) })?;
+    let mut sa = SECURITY_ATTRIBUTES {
+        n_length: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+        lp_security_descriptor: ptr::null_mut(),
+        b_inherit_handle: inheritable as BOOL,
+    };
+    let sa_ptr = if inheritable {
+        &mut sa as *mut SECURITY_ATTRIBUTES
+    } else {
+        ptr::null_mut()
+    };
+    cvt(unsafe { CreatePipe(&mut read, &mut write, sa_ptr as *mut c_void, 0) })?;
     unsafe {
         Ok((
             OwnedHandle::from_raw_handle(read as RawHandle),
@@ -503,7 +545,11 @@ fn read_loop(source: OwnedHandle, tx: SyncSender<Event>) {
     }
 }
 
-fn spawn_child(hpcon: HPCON, command_line: &str) -> io::Result<(OwnedHandle, u32)> {
+fn spawn_child(
+    hpcon: HPCON,
+    command_line: &str,
+    cfg: SpawnConfig,
+) -> io::Result<(OwnedHandle, u32)> {
     // The attribute list has to be sized first: the call fails with
     // ERROR_INSUFFICIENT_BUFFER and writes the required size.
     let mut size: usize = 0;
@@ -517,15 +563,19 @@ fn spawn_child(hpcon: HPCON, command_line: &str) -> io::Result<(OwnedHandle, u32
     cvt(unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) })?;
 
     // Handle-valued attribute, like PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the
-    // value is the HPCON itself, not a pointer to it. Passing a pointer makes
-    // CreateProcessW succeed with a child that is not attached to any console,
-    // which then exits immediately without producing output.
+    // value is the HPCON itself, not a pointer to it.
+    let mut hpcon_copy = hpcon;
+    let value = if cfg.hpc_as_pointer {
+        &mut hpcon_copy as *mut HPCON as *mut c_void
+    } else {
+        hpcon as *mut c_void
+    };
     let updated = cvt(unsafe {
         UpdateProcThreadAttribute(
             list,
             0,
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            hpcon as *mut c_void,
+            value,
             std::mem::size_of::<HPCON>(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -548,7 +598,7 @@ fn spawn_child(hpcon: HPCON, command_line: &str) -> io::Result<(OwnedHandle, u32
             cmd.as_mut_ptr(),
             ptr::null_mut(),
             ptr::null_mut(),
-            0,
+            cfg.inherit_handles as BOOL,
             EXTENDED_STARTUPINFO_PRESENT,
             ptr::null_mut(),
             ptr::null(),

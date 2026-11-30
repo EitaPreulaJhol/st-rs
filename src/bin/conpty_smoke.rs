@@ -28,7 +28,7 @@ fn main() {
 
 #[cfg(windows)]
 mod imp {
-    use st::pty::Pty;
+    use st::pty::{Pty, SpawnConfig};
     use std::time::{Duration, Instant};
 
     const STARTUP: Duration = Duration::from_secs(30);
@@ -40,24 +40,64 @@ mod imp {
         let shell = std::env::var("COMSPEC")
             .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
 
-        // 1. A one-shot command isolates the pty from any interactivity: if the
-        //    child is attached to the pseudoconsole at all, its output arrives.
-        {
-            let mut h = Harness::new(&format!("\"{shell}\" /c echo CONPTY-MARKER"), 80, 24)?;
-            println!(
-                "spawned a one-shot command inside a pseudoconsole, hPC {:x}, children: {}",
-                h.pty.handle() as usize,
-                child_processes()
-            );
-            h.expect("CONPTY-MARKER", STARTUP)?;
-            println!("one-shot output arrived");
-            match h.pty.wait(Some(Duration::from_secs(30))) {
-                Ok(Some(0)) => println!("the one-shot child exited cleanly"),
-                Ok(Some(code)) => return Err(format!("the one-shot child exited with {code}")),
-                Ok(None) => return Err("the one-shot child did not exit".into()),
-                Err(e) => return Err(format!("wait: {e}")),
+        // 1. Which setup the pseudoconsole accepts? Each variant runs a
+        //    one-shot command, so the answer does not depend on whether an
+        //    interactive shell stays alive.
+        let mut working: Vec<&str> = Vec::new();
+        for (name, cfg) in [
+            ("documented (private pipes, HPCON by value)", SpawnConfig::default()),
+            (
+                "HPCON as pointer",
+                SpawnConfig {
+                    hpc_as_pointer: true,
+                    ..SpawnConfig::default()
+                },
+            ),
+            (
+                "inheritable pipes",
+                SpawnConfig {
+                    inheritable_pipes: true,
+                    ..SpawnConfig::default()
+                },
+            ),
+            (
+                "inheritable pipes, HPCON as pointer",
+                SpawnConfig {
+                    inheritable_pipes: true,
+                    hpc_as_pointer: true,
+                    ..SpawnConfig::default()
+                },
+            ),
+            (
+                "inheritable pipes + bInheritHandles",
+                SpawnConfig {
+                    inheritable_pipes: true,
+                    inherit_handles: true,
+                    ..SpawnConfig::default()
+                },
+            ),
+        ] {
+            let line = format!("\"{shell}\" /c echo CONPTY-MARKER");
+            let mut h = match Harness::new_with(&line, 80, 24, cfg) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("variant {name}: spawn failed: {e}");
+                    continue;
+                }
+            };
+            match h.expect("CONPTY-MARKER", Duration::from_secs(8)) {
+                Ok(()) => {
+                    println!("variant {name}: WORKED");
+                    working.push(name);
+                }
+                Err(_) => println!("variant {name}: no output"),
             }
+            h.pty.hangup();
         }
+        if working.is_empty() {
+            return Err("no pseudoconsole setup produced any output".into());
+        }
+        println!("variants that worked: {}", working.join("; "));
 
         // 2. An interactive shell exercises input, the initial geometry and
         //    ResizePseudoConsole the way the terminal frontend will.
@@ -170,7 +210,16 @@ mod imp {
 
     impl Harness {
         fn new(command_line: &str, cols: u16, rows: u16) -> Result<Harness, String> {
-            let pty = Pty::spawn(command_line, cols, rows)
+            Harness::new_with(command_line, cols, rows, SpawnConfig::default())
+        }
+
+        fn new_with(
+            command_line: &str,
+            cols: u16,
+            rows: u16,
+            cfg: SpawnConfig,
+        ) -> Result<Harness, String> {
+            let pty = Pty::spawn_with(command_line, cols, rows, cfg)
                 .map_err(|e| format!("spawn {command_line:?}: {e}"))?;
             Ok(Harness {
                 pty,

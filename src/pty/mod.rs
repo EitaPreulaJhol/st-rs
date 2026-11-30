@@ -16,4 +16,4 @@
 mod win;
 
 #[cfg(windows)]
-pub use win::Pty;
+pub use win::{Pty, SpawnConfig};
