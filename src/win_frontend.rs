@@ -632,8 +632,17 @@ impl App {
         self.xloadcols();
         self.win.mode |= MODE_VISIBLE | MODE_FOCUSED;
 
-        // The shell was started by `tnew` before the window existed; tell it
-        // the geometry it will actually get.
+        // `x.rs` starts the shell from its `xinit` as well: the pty needs the
+        // geometry and the caller's option handling, not the window.
+        let cmd = config::SHELL.to_string();
+        let args = if self.opts.cmd.is_empty() {
+            None
+        } else {
+            Some(self.opts.cmd.clone())
+        };
+        let line = self.opts.line.clone();
+        let io = self.opts.io.clone();
+        self.ttynew(line.as_ref(), &cmd, io.as_ref(), args.as_deref());
         self.ttyresize(cols * cw, rows * ch);
     }
 

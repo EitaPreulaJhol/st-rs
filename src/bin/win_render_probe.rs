@@ -67,7 +67,7 @@ mod imp {
         println!("frame: {width}x{height} px");
 
         let mut back = Dib::new(width, height).map_err(|e| format!("dib: {e}"))?;
-        let stats = render::paint(&mut back, &fonts, &screen, Some((2, 4)), CURSOR);
+        let stats = screen.paint(&mut back, &fonts, Some((2, 4)), CURSOR);
         println!("paint: {} runs, {} refused", stats.runs, stats.failed);
 
         // The frame has to contain more than the background: text, rules and
