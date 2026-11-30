@@ -832,10 +832,9 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub fn match_mask(&self, mask: u32, state: u32) -> bool {
-        if mask & config::XK_ANY_MOD != 0 {
-            return true;
-        }
-        mask == state
+        // Same rule as `x.rs`: XK_ANY_MOD is "no modifier required", not a bit
+        // test, and the ignored modifiers never take part.
+        mask == config::XK_ANY_MOD || mask == (state & !config::IGNOREMOD)
     }
 
     pub fn hotkey(&self, k: u64, state: u32) -> Option<&'static [u8]> {
