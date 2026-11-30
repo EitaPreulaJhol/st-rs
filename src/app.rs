@@ -12,14 +12,18 @@ use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::time::Instant;
 
+#[cfg(unix)]
 use x11::xft::{XftColor, XftDraw, XftFont, XftGlyphFontSpec};
+#[cfg(unix)]
 use x11::xlib::{
     Colormap, Display, Pixmap, Visual, Window, XPoint, XSetWindowAttributes, GC, XIC, XIM,
 };
+#[cfg(unix)]
 use x11::xrender::XRenderColor;
 
+#[cfg(unix)]
 use crate::ffi::{FcFontSet, FcPattern, XVaNestedList};
-use crate::x::Options;
+use crate::opts::Options;
 
 // Arbitrary sizes
 pub const UTF_INVALID: u32 = 0xFFFD;
@@ -411,6 +415,7 @@ pub struct TermWindow {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(unix)]
 pub struct Font {
     pub height: i32,
     pub width: i32,
@@ -425,6 +430,7 @@ pub struct Font {
     pub pattern: *mut FcPattern,
 }
 
+#[cfg(unix)]
 impl Default for Font {
     fn default() -> Self {
         Font {
@@ -443,6 +449,7 @@ impl Default for Font {
     }
 }
 
+#[cfg(unix)]
 pub struct DC {
     pub col: Vec<XftColor>,
     pub collen: usize,
@@ -453,6 +460,7 @@ pub struct DC {
     pub gc: GC,
 }
 
+#[cfg(unix)]
 impl Default for DC {
     fn default() -> Self {
         DC {
@@ -468,6 +476,7 @@ impl Default for DC {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(unix)]
 pub struct Ime {
     pub xim: XIM,
     pub xic: XIC,
@@ -475,6 +484,7 @@ pub struct Ime {
     pub spotlist: XVaNestedList,
 }
 
+#[cfg(unix)]
 impl Default for Ime {
     fn default() -> Self {
         Ime {
@@ -486,6 +496,7 @@ impl Default for Ime {
     }
 }
 
+#[cfg(unix)]
 pub struct XWindow {
     pub dpy: *mut Display,
     pub cmap: Colormap,
@@ -523,6 +534,7 @@ pub struct XWindow {
     pub gm: i32,
 }
 
+#[cfg(unix)]
 impl Default for XWindow {
     fn default() -> Self {
         XWindow {
@@ -564,6 +576,7 @@ impl Default for XWindow {
     }
 }
 
+#[cfg(unix)]
 pub struct XSelection {
     pub xtarget: u64,
     pub primary: Option<Vec<u8>>,
@@ -572,6 +585,7 @@ pub struct XSelection {
     pub tclick2: Instant,
 }
 
+#[cfg(unix)]
 impl Default for XSelection {
     fn default() -> Self {
         XSelection {
@@ -584,6 +598,7 @@ impl Default for XSelection {
     }
 }
 
+#[cfg(unix)]
 pub struct Fontcache {
     pub font: *mut XftFont,
     pub flags: i32,
@@ -607,11 +622,19 @@ pub struct App {
     pub ttybuf: Vec<u8>,
     pub ttybuflen: usize,
 
+    #[cfg(unix)]
     pub xw: XWindow,
+    #[cfg(unix)]
     pub dc: DC,
+    #[cfg(unix)]
     pub xsel: XSelection,
     pub win: TermWindow,
+    #[cfg(unix)]
     pub frc: Vec<Fontcache>,
+    /// The Win32 frontend state: window, back buffer, fonts, palette and the
+    /// pseudoconsole. Mutually exclusive with the X11 fields above.
+    #[cfg(windows)]
+    pub ww: crate::win_frontend::State,
 
     pub usedfont: CString,
     pub usedfontsize: f64,
@@ -652,6 +675,7 @@ pub struct App {
     pub gfx: crate::graphics::Graphics,
     pub gfx_alt: crate::graphics::Graphics,
     /// Images uploaded to the X server.
+    #[cfg(unix)]
     pub ximg: crate::ximage::XImages,
     /// Which layers `xdrawline` draws (`DRAW_*`), for drawing images
     /// between the background and the text.
@@ -670,7 +694,15 @@ impl App {
             ..Default::default()
         };
         app.iofd = 1;
-        app.ttybuf = vec![0; libc::BUFSIZ as usize];
+        #[cfg(unix)]
+        {
+            app.ttybuf = vec![0; libc::BUFSIZ as usize];
+        }
+        #[cfg(windows)]
+        {
+            // Reading the console in 8 KiB units; see `State::ttyread`.
+            app.ttybuf = vec![0; 8192];
+        }
         app.usedfont = CString::new(crate::config::FONT).unwrap();
         app.opts = opts;
         app.defaultfontsize = 0.0;
@@ -807,6 +839,7 @@ pub fn is_truecolor(x: u32) -> bool {
     (1 << 24) & x != 0
 }
 
+#[cfg(unix)]
 pub fn xrender_color(red: u16, green: u16, blue: u16, alpha: u16) -> XRenderColor {
     XRenderColor {
         red,

@@ -30,6 +30,37 @@ jobs:
       - name: ConPTY smoke test
         run: cargo run --release --locked --bin conpty_smoke
 
+  frontend:
+    name: win32-frontend
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the terminal
+        run: cargo build --release --locked --bin st
+
+      - name: Run it and capture the window
+        shell: pwsh
+        run: |
+          $shot = Join-Path $env:GITHUB_WORKSPACE "st-selftest.png"
+          $env:ST_WINDOWS_SELFTEST = $shot
+          $p = Start-Process -FilePath "target\release\st.exe" -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(90000)) {
+            $p.Kill()
+            throw "st.exe did not exit on its own"
+          }
+          if ($p.ExitCode -ne 0) { throw "st.exe exited with $($p.ExitCode)" }
+          if (-not (Test-Path $shot)) { throw "st.exe did not write the screenshot" }
+          Write-Host ("screenshot: {0} bytes" -f (Get-Item $shot).Length)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: st-window
+          path: st-selftest.png
+          if-no-files-found: error
+
   render:
     name: gdi-render
     runs-on: windows-latest

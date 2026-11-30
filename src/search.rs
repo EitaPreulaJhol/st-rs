@@ -130,7 +130,13 @@ impl App {
                 self.selstart(m.start.1, y0 as i32, 0);
                 self.selextend(m.end.1, y1 as i32, SEL_REGULAR, false);
                 self.selextend(m.end.1, y1 as i32, SEL_REGULAR, true);
+                #[cfg(unix)]
                 if !self.xw.dpy.is_null() {
+                    let s = self.getsel();
+                    self.setsel(s, 0);
+                }
+                #[cfg(windows)]
+                {
                     let s = self.getsel();
                     self.setsel(s, 0);
                 }
@@ -229,9 +235,8 @@ impl App {
     /// Handle a key while the search bar is open.  `text` is what the key
     /// typed.
     pub fn searchkey(&mut self, ksym: u64, state: u32, text: &[u8]) {
-        use x11::keysym::*;
-        use x11::xlib::{ControlMask, Mod1Mask, ShiftMask};
-        let ksym = ksym as u32;
+        use crate::keysym::*;
+        let ksym = ksym as u64;
         let ctrl = state & ControlMask != 0;
         let shift = state & ShiftMask != 0;
         match ksym {
@@ -436,7 +441,7 @@ mod tests {
         unsafe {
             libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
-        let mut app = App::new(crate::x::Options::default());
+        let mut app = App::new(crate::opts::Options::default());
         app.tnew(20, 5);
         for i in 0..30 {
             let s = format!("line {}\r\n", i);

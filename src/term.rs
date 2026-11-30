@@ -3,11 +3,40 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
+#[cfg(unix)]
 use std::ptr;
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
+#[cfg(unix)]
 extern "C" {
     fn wcwidth(c: libc::wchar_t) -> libc::c_int;
+}
+
+/// `wcwidth` is not part of the Windows CRT. This is the subset of the
+/// Unicode width tables a terminal needs: zero for combining marks and
+/// control characters, two for the East Asian wide/fullwidth blocks and for
+/// emoji, one for everything else.
+#[cfg(windows)]
+fn wcwidth(c: libc::wchar_t) -> libc::c_int {
+    let c = c as u32;
+    match c {
+        0 => return 0,
+        // Combining marks and zero-width formatting characters.
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x0610..=0x061A => return 0,
+        0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0xFE00..=0xFE0F => return 0,
+        0xFE20..=0xFE2F | 0xE0100..=0xE01EF => return 0,
+        // Control characters.
+        0x00..=0x1F | 0x7F..=0xA0 => return 0,
+        // Wide and fullwidth blocks.
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF => return 2,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF => return 2,
+        0xA960..=0xA97F | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF => return 2,
+        0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 => return 2,
+        0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x1FA70..=0x1FAFF => return 2,
+        0x20000..=0x2FFFD | 0x30000..=0x3FFFD => return 2,
+        _ => 1,
+    }
 }
 
 use crate::app::*;
@@ -20,6 +49,7 @@ use crate::graphics;
 // ---------------------------------------------------------------------------
 
 /// `xwrite`: write the whole buffer, returning the number of bytes queued.
+#[cfg(unix)]
 pub unsafe fn xwrite(fd: i32, s: &[u8]) -> isize {
     let aux = s.len() as isize;
     let mut off = 0usize;
@@ -33,8 +63,25 @@ pub unsafe fn xwrite(fd: i32, s: &[u8]) -> isize {
     aux
 }
 
+/// Windows has no file descriptor table for the standard streams; everything
+/// this is used for (the print buffer and stdout) goes to stdout.
+#[cfg(windows)]
+pub unsafe fn xwrite(_fd: i32, s: &[u8]) -> isize {
+    use std::io::Write;
+    match std::io::stdout().write_all(s) {
+        Ok(()) => s.len() as isize,
+        Err(_) => -1,
+    }
+}
+
+#[cfg(unix)]
 fn read_errno() -> i32 {
     unsafe { *libc::__errno_location() }
+}
+
+#[cfg(windows)]
+fn read_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 fn errno_message(e: i32) -> String {
@@ -542,6 +589,7 @@ pub fn osc7_path(uri: &[u8], thishost: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// This machine's host name.
+#[cfg(unix)]
 pub fn hostname() -> Vec<u8> {
     let mut buf = [0u8; 256];
     let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
@@ -550,6 +598,13 @@ pub fn hostname() -> Vec<u8> {
     }
     let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     buf[..n].to_vec()
+}
+
+#[cfg(windows)]
+pub fn hostname() -> Vec<u8> {
+    std::env::var("COMPUTERNAME")
+        .unwrap_or_default()
+        .into_bytes()
 }
 
 impl App {
@@ -766,6 +821,7 @@ impl App {
     }
 
     /// Open the URL under (row, col) with `config::URLHANDLER`.
+    #[cfg(unix)]
     pub fn followurl(&mut self, row: i32, col: i32) {
         let url = match self.url_at(row, col) {
             // Never let a link pose as an option to the handler.
@@ -810,6 +866,7 @@ impl App {
 impl App {
     /// Working directory for a new terminal: the one the shell reported
     /// through OSC 7, else the foreground process's, else the shell's.
+    #[cfg(unix)]
     pub fn newterm_dir(&self) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         if let Some(d) = &self.cwd {
@@ -848,6 +905,7 @@ impl App {
     }
 
     /// Open another st window in the current directory (`Ctrl+Shift+Enter`).
+    #[cfg(unix)]
     pub fn newterm(&mut self, _arg: &Arg) {
         use std::os::unix::ffi::OsStrExt;
         let dir = self
@@ -890,9 +948,10 @@ impl App {
 }
 
 // ---------------------------------------------------------------------------
-// Shell / pty
+// Shell / pty (POSIX)
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 impl App {
     /// Replace the process with the configured shell/command.  Never returns.
     fn execsh(&mut self, cmd: &str, args: Option<&[CString]>) -> ! {
@@ -1225,6 +1284,7 @@ impl App {
     }
 }
 
+#[cfg(unix)]
 fn set_env(key: &str, val: &str) {
     let k = cstring(key.as_bytes());
     let v = cstring(val.as_bytes());
@@ -1233,6 +1293,12 @@ fn set_env(key: &str, val: &str) {
     }
 }
 
+#[cfg(windows)]
+fn set_env(key: &str, val: &str) {
+    std::env::set_var(key, val);
+}
+
+#[cfg(unix)]
 extern "C" fn sigchld_handler(_sig: libc::c_int) {
     unsafe {
         let mut stat: libc::c_int = 0;
@@ -3053,7 +3119,10 @@ impl App {
         } else {
             len = utf8encode(u, &mut c);
             if !control {
+                #[cfg(unix)]
                 let w = unsafe { wcwidth(u as libc::wchar_t) };
+                #[cfg(windows)]
+                let w = wcwidth(u as libc::wchar_t);
                 width = if w == -1 { 1 } else { w };
             }
         }
@@ -3576,12 +3645,19 @@ impl App {
         self.tdumpsel();
     }
 
+    #[cfg(unix)]
     pub fn sendbreak(&mut self, _arg: &Arg) {
         let rc = unsafe { libc::tcsendbreak(CMDFD.load(Ordering::Relaxed), 0) };
         if rc != 0 {
             eprintln!("Error sending break: {}", last_errno_message());
         }
     }
+
+    /// ConPTY has no break signal; the console's own Ctrl+C is what a user
+    /// would send instead.
+    #[cfg(windows)]
+    pub fn sendbreak(&mut self, _arg: &Arg) {}
+
 
     pub fn tdumpsel(&mut self) {
         if let Some(ptr) = self.getsel() {
@@ -3700,10 +3776,14 @@ impl App {
         // While viewing history, all visible rows depend on the offset; a
         // normal dirty-row update would mark the wrong screen rows.  Images
         // can cover any row, so their changes redraw everything too.
+        #[cfg(unix)]
         if self.term.scr != 0 || self.gfx.gen != self.ximg.gen || self.ximg.layered {
             self.tfulldirt();
         }
-        self.ximg.gen = self.gfx.gen;
+        #[cfg(unix)]
+        {
+            self.ximg.gen = self.gfx.gen;
+        }
 
         self.term.ocx = limit(ocx, 0, self.term.col - 1);
         self.term.ocy = limit(ocy, 0, self.term.row - 1);
@@ -3714,10 +3794,15 @@ impl App {
             cx = max(cx - 1, 0);
         }
 
-        self.ximg.layered = self.gfx.has_content() && self.drawlayered();
-        if !self.ximg.layered {
-            self.drawregion(0, 0, self.term.col, self.term.row);
+        #[cfg(unix)]
+        {
+            self.ximg.layered = self.gfx.has_content() && self.drawlayered();
+            if !self.ximg.layered {
+                self.drawregion(0, 0, self.term.col, self.term.row);
+            }
         }
+        #[cfg(windows)]
+        self.drawregion(0, 0, self.term.col, self.term.row);
         if let Some(bar) = self.searchbar() {
             // Drawn over the last row on every frame; closing the bar marks
             // the screen dirty.
@@ -3730,6 +3815,7 @@ impl App {
         self.term.ocx = cx;
         self.term.ocy = self.term.c.y;
         self.xfinishdraw();
+        #[cfg(unix)]
         self.image_cleanup();
         if ocx != self.term.ocx || ocy != self.term.ocy {
             self.xximspot(self.term.ocx, self.term.ocy);
@@ -3778,7 +3864,7 @@ mod tests {
         unsafe {
             libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
-        let mut app = App::new(crate::x::Options::default());
+        let mut app = App::new(crate::opts::Options::default());
         app.tnew(cols, rows);
         app
     }

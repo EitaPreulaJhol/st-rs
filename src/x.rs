@@ -33,17 +33,7 @@ use crate::term::utf8encode;
 const XEMBED_FOCUS_IN: c_long = 4;
 const XEMBED_FOCUS_OUT: c_long = 5;
 
-#[derive(Default)]
-pub struct Options {
-    pub class: Option<CString>,
-    pub cmd: Vec<CString>,
-    pub embed: Option<CString>,
-    pub font: Option<CString>,
-    pub io: Option<CString>,
-    pub line: Option<CString>,
-    pub name: Option<CString>,
-    pub title: Option<CString>,
-}
+
 
 fn xevent_type(ev: &XEvent) -> c_int {
     unsafe { ev.type_ }
@@ -3263,119 +3253,11 @@ impl App {
     }
 }
 
-pub fn usage(argv0: &str) -> ! {
-    die(&format!(
-        "usage: {} [-aiv] [-c class] [-f font] [-g geometry] [-n name] [-o file]\n\
-         \x20         [-T title] [-t title] [-w windowid] [[-e] command [args ...]]\n\
-         \x20      {} [-aiv] [-c class] [-f font] [-g geometry] [-n name] [-o file]\n\
-         \x20         [-T title] [-t title] [-w windowid] -l line [stty_args ...]\n",
-        argv0, argv0
-    ))
-}
 
 // ---------------------------------------------------------------------------
 // Command line
 // ---------------------------------------------------------------------------
 
-pub struct ParsedArgs {
-    pub opts: Options,
-    pub cols: u32,
-    pub rows: u32,
-}
-
-/// Port of the ARGBEGIN/ARGEND argument handling in `main()`.
-pub fn parse_args(argv: &[std::ffi::OsString], app: &mut App, argv0: &str) -> ParsedArgs {
-    let mut opts = Options::default();
-    let mut cols = config::COLS;
-    let mut rows = config::ROWS;
-    let mut i = 1usize;
-    let mut command_start: Option<usize> = None;
-
-    'outer: while i < argv.len() {
-        let arg = argv[i].to_string_lossy().into_owned();
-        if !arg.starts_with('-') || arg.len() == 1 {
-            break;
-        }
-        if arg == "--" {
-            i += 1;
-            command_start = Some(i);
-            break;
-        }
-
-        let chars: Vec<char> = arg.chars().skip(1).collect();
-        let mut ci = 0usize;
-        while ci < chars.len() {
-            let c = chars[ci];
-            match c {
-                'a' => app.allowaltscreen = false,
-                'i' => app.xw.isfixed = true,
-                'v' => die(&format!("{} {}\n", argv0, env!("CARGO_PKG_VERSION"))),
-                'e' => {
-                    // Remaining args are the command; the rest of this
-                    // argument is ignored, like the C version.
-                    command_start = Some(i + 1);
-                    break 'outer;
-                }
-                'c' | 'f' | 'g' | 'o' | 'l' | 'n' | 't' | 'T' | 'w' | 'A' => {
-                    let rest: String = chars[ci + 1..].iter().collect();
-                    let value = if !rest.is_empty() {
-                        rest
-                    } else {
-                        i += 1;
-                        if i >= argv.len() {
-                            usage(argv0);
-                        }
-                        argv[i].to_string_lossy().into_owned()
-                    };
-
-                    match c {
-                        'c' => opts.class = Some(CString::new(value).unwrap()),
-                        'f' => opts.font = Some(CString::new(value).unwrap()),
-                        'o' => opts.io = Some(CString::new(value).unwrap()),
-                        'l' => opts.line = Some(CString::new(value).unwrap()),
-                        'n' => opts.name = Some(CString::new(value).unwrap()),
-                        't' | 'T' => opts.title = Some(CString::new(value).unwrap()),
-                        'w' => opts.embed = Some(CString::new(value).unwrap()),
-                        'A' => {
-                            app.alpha = value
-                                .parse::<f32>()
-                                .unwrap_or(0.0)
-                                .clamp(0.0, 1.0);
-                        }
-                        'g' => {
-                            let g = CString::new(value).unwrap();
-                            let mut x = app.xw.l;
-                            let mut y = app.xw.t;
-                            let mut w = cols;
-                            let mut h = rows;
-                            app.xw.gm = unsafe {
-                                XParseGeometry(g.as_ptr(), &mut x, &mut y, &mut w, &mut h)
-                            };
-                            app.xw.l = x;
-                            app.xw.t = y;
-                            cols = w;
-                            rows = h;
-                        }
-                        _ => unreachable!(),
-                    }
-                    break; // the rest of this argument was the value
-                }
-                _ => usage(argv0),
-            }
-            ci += 1;
-        }
-        i += 1;
-    }
-
-    if command_start.is_none() && i < argv.len() {
-        command_start = Some(i);
-    }
-    if let Some(start) = command_start {
-        opts.cmd = argv[start..].iter().map(|s| os_to_cstring(s)).collect();
-    }
-
-    ParsedArgs { opts, cols, rows }
-}
 
 #[cfg(test)]
 mod tests {
@@ -3393,7 +3275,7 @@ mod tests {
 
     #[test]
     fn configured_hotkeys_are_matched() {
-        let app = App::new(Options::default());
+        let app = App::new(crate::opts::Options::default());
         let ret = x11::keysym::XK_Return as KeySym;
         let kp_enter = x11::keysym::XK_KP_Enter as KeySym;
         let end = x11::keysym::XK_End as KeySym;
@@ -3473,10 +3355,10 @@ mod alpha_tests {
             ("2", 1.0),
             ("nonsense", 0.0),
         ] {
-            let mut app = App::new(Options::default());
+            let mut app = App::new(crate::opts::Options::default());
             let argv: Vec<std::ffi::OsString> =
                 ["st", "-A", arg].iter().map(std::ffi::OsString::from).collect();
-            parse_args(&argv, &mut app, "st");
+            crate::opts::parse_args(&argv, &mut app, "st");
             assert_eq!(app.alpha, want, "-A {}", arg);
         }
     }

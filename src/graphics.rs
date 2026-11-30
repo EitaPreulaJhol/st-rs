@@ -14,10 +14,15 @@
 //! The protocol is described in kitty's `docs/graphics-protocol.rst`.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr};
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -540,7 +545,7 @@ fn read_file(path: &[u8], temp: bool, size: u32, off: u32) -> std::io::Result<Ve
     if path.is_empty() || path.contains(&0) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let canon = std::fs::canonicalize(Path::new(OsStr::from_bytes(path)))?;
+    let canon = std::fs::canonicalize(Path::new(&os_from_bytes(path)))?;
     if sensitive(&canon) {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
@@ -550,7 +555,7 @@ fn read_file(path: &[u8], temp: bool, size: u32, off: u32) -> std::io::Result<Ve
     }
     let res = File::open(&canon).and_then(|mut f| read_range(&mut f, meta.len(), size, off));
     if temp
-        && canon.as_os_str().as_bytes().windows(21).any(|w| w == b"tty-graphics-protocol")
+        && contains_bytes(&canon, b"tty-graphics-protocol")
         && temp_dirs().iter().any(|d| canon.starts_with(d))
     {
         let _ = std::fs::remove_file(&canon);
@@ -558,7 +563,20 @@ fn read_file(path: &[u8], temp: bool, size: u32, off: u32) -> std::io::Result<Ve
     res
 }
 
+/// `t=s` on Unix; Windows has no `shm_open`, so it is rejected the same way a
+/// missing object would be.
+#[cfg(unix)]
+fn read_shared_memory(name: &[u8], size: u32, off: u32) -> std::io::Result<Vec<u8>> {
+    read_shm(name, size, off)
+}
+
+#[cfg(windows)]
+fn read_shared_memory(_name: &[u8], _size: u32, _off: u32) -> std::io::Result<Vec<u8>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// Read a POSIX shared memory object (`t=s`) and unlink it.
+#[cfg(unix)]
 fn read_shm(name: &[u8], size: u32, off: u32) -> std::io::Result<Vec<u8>> {
     let cname = CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
@@ -577,6 +595,49 @@ fn read_shm(name: &[u8], size: u32, off: u32) -> std::io::Result<Vec<u8>> {
     res
 }
 
+/// A path from the bytes a transmission carries. Windows paths are UTF-16, so
+/// the lossy conversion is the closest thing available there.
+#[cfg(unix)]
+fn os_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(windows)]
+fn os_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Whether the path contains `needle`, byte for byte.
+#[cfg(unix)]
+fn contains_bytes(path: &Path, needle: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w == needle)
+}
+
+#[cfg(windows)]
+fn contains_bytes(path: &Path, needle: &[u8]) -> bool {
+    path.to_string_lossy()
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w == needle)
+}
+
+/// The bytes of a path, for tests and for the file medium.
+fn os_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
 /// The bytes a transmission refers to: the payload itself, or the file or
 /// shared memory object it names.
 fn read_medium(cmd: &Cmd, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -586,7 +647,7 @@ fn read_medium(cmd: &Cmd, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         // the replies to learn about local files.
         b'f' | b't' => read_file(&bytes, cmd.t == b't', cmd.S, cmd.O)
             .map_err(|_| "EBADF:Failed to read image file".to_string()),
-        b's' => read_shm(&bytes, cmd.S, cmd.O)
+        b's' => read_shared_memory(&bytes, cmd.S, cmd.O)
             .map_err(|_| "EBADF:Failed to read image from shared memory".to_string()),
         _ => Err("EINVAL:Unknown transmission medium".into()),
     }
@@ -2541,7 +2602,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("st-tty-graphics-protocol-{}.rgba", std::process::id()));
         std::fs::write(&path, [0u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        let p = b64(path.as_os_str().as_bytes());
+        let p = b64(&os_bytes(&path));
         let mut g = gfx();
         let o = cmd(&mut g, &format!("a=t,t=f,f=32,s=1,v=1,O=4,S=4,i=1;{}", p), &ctx(0, 0));
         assert_eq!(reply_str(&o), "\x1b_Gi=1;OK\x1b\\");
