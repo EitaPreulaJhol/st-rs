@@ -942,7 +942,19 @@ impl App {
             kind,
             time: 0,
         };
+        if self.ww.selftest.is_some() {
+            println!(
+                "selftest: mouse msg {msg:#06x} -> kind {:?} button {} at ({}, {}) state {state:#x}",
+                kind, button, m.x, m.y
+            );
+        }
         self.mouse(&m);
+        if self.ww.selftest.is_some() {
+            println!(
+                "selftest:   selection mode {} ob ({}, {}) oe ({}, {}) buttons {}",
+                self.sel.mode, self.sel.ob.x, self.sel.ob.y, self.sel.oe.x, self.sel.oe.y, self.buttons
+            );
+        }
         if kind != Kind::Press {
             self.tfulldirt();
             self.redraw();
@@ -1371,9 +1383,15 @@ impl App {
         let x1 = (col + len) * cw + border - 1;
         let hwnd = self.ww.hwnd;
         unsafe {
-            PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam(x0, y0));
-            PostMessageW(hwnd, WM_MOUSEMOVE, 1, lparam(x1, y0));
-            PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam(x1, y0));
+            let a = PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam(x0, y0));
+            let b = PostMessageW(hwnd, WM_MOUSEMOVE, 1, lparam(x1, y0));
+            let c = PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam(x1, y0));
+            if a == 0 || b == 0 || c == 0 {
+                println!(
+                    "selftest: posting failed: {a}/{b}/{c}: {}",
+                    sys::last_error()
+                );
+            }
         }
         println!("selftest: dragged from ({x0},{y0}) to ({x1},{y0})");
     }
