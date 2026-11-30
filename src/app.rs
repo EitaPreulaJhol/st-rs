@@ -234,6 +234,24 @@ impl TCursor {
     }
 }
 
+/// When the last two presses happened, for double and triple click snapping.
+/// Shared, because both frontends snap the same way.
+#[derive(Clone, Copy)]
+pub struct ClickClock {
+    pub last: Instant,
+    pub previous: Instant,
+}
+
+impl Default for ClickClock {
+    fn default() -> ClickClock {
+        let now = Instant::now();
+        ClickClock {
+            last: now,
+            previous: now,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Coord {
     pub x: i32,
@@ -581,8 +599,7 @@ pub struct XSelection {
     pub xtarget: u64,
     pub primary: Option<Vec<u8>>,
     pub clipboard: Option<Vec<u8>>,
-    pub tclick1: Instant,
-    pub tclick2: Instant,
+
 }
 
 #[cfg(unix)]
@@ -592,8 +609,7 @@ impl Default for XSelection {
             xtarget: 0,
             primary: None,
             clipboard: None,
-            tclick1: Instant::now(),
-            tclick2: Instant::now(),
+
         }
     }
 }
@@ -651,6 +667,7 @@ pub struct App {
     pub buttons: u32,
     pub mouse_ox: i32,
     pub mouse_oy: i32,
+    pub clicks: ClickClock,
 
     /// Current cursor style blinks (styles 0, 1, 3, 5 and 7).
     pub cursorblinks: bool,

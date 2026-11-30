@@ -166,3 +166,10 @@ pub const XK_X: u64 = 0x58;
 pub const XK_Z: u64 = 0x5A;
 
 pub const XK_Tab: u64 = 0xFF09;
+
+/// Button state bits, as X11 numbers them.
+pub const Button1Mask: u32 = 1 << 8;
+pub const Button2Mask: u32 = 1 << 9;
+pub const Button3Mask: u32 = 1 << 10;
+pub const Button4Mask: u32 = 1 << 11;
+pub const Button5Mask: u32 = 1 << 12;

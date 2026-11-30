@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::app::*;
 use crate::config;
 use crate::config::DEFAULTFG;
+use crate::mouse::{Kind, Mouse};
 use crate::keysym;
 use crate::keysym::*;
 use st::pty::Pty;
@@ -35,6 +36,13 @@ use st::win::sys;
 const WM_QUIT: sys::UINT = 0x0012;
 const WM_TIMER: sys::UINT = 0x0113;
 const WM_SETFOCUS: sys::UINT = 0x0007;
+const WM_MOUSEMOVE: sys::UINT = 0x0200;
+const WM_LBUTTONDOWN: sys::UINT = 0x0201;
+const WM_LBUTTONUP: sys::UINT = 0x0202;
+const WM_RBUTTONDOWN: sys::UINT = 0x0204;
+const WM_RBUTTONUP: sys::UINT = 0x0205;
+const WM_MBUTTONDOWN: sys::UINT = 0x0207;
+const WM_MBUTTONUP: sys::UINT = 0x0208;
 const WM_KILLFOCUS: sys::UINT = 0x0008;
 const PM_REMOVE: sys::UINT = 0x0001;
 const QS_ALLINPUT: sys::UINT = 0x04FF;
@@ -64,6 +72,8 @@ extern "system" {
     fn GlobalLock(mem: sys::HANDLE) -> *mut std::ffi::c_void;
     fn GlobalUnlock(mem: sys::HANDLE) -> sys::BOOL;
     fn GlobalSize(mem: sys::HANDLE) -> usize;
+    fn ScreenToClient(hwnd: sys::HWND, point: *mut sys::POINT) -> sys::BOOL;
+    fn PostMessageW(hwnd: sys::HWND, msg: sys::UINT, w: sys::WPARAM, l: sys::LPARAM) -> sys::BOOL;
 }
 
 const CF_UNICODETEXT: sys::UINT = 13;
@@ -88,8 +98,8 @@ pub struct State {
     closing: bool,
     /// `Primary` selection as text, mirrored to the Windows clipboard.
     pub(crate) clipboard: Option<Vec<u8>>,
-    /// Diagnostic mode: capture the window once and exit.
-    selftest: Option<PathBuf>,
+    /// Diagnostic mode: type, select, capture and exit with a verdict.
+    selftest: Option<SelfTest>,
     started: Instant,
 }
 
@@ -106,10 +116,31 @@ impl Default for State {
             cell: (0, 0),
             closing: false,
             clipboard: None,
-            selftest: std::env::var_os("ST_WINDOWS_SELFTEST").map(PathBuf::from),
+            selftest: std::env::var_os("ST_WINDOWS_SELFTEST").map(|p| SelfTest {
+                path: PathBuf::from(p),
+                phase: 0,
+                phase_started: Instant::now(),
+            }),
             started: Instant::now(),
         }
     }
+}
+
+/// Steps of the scripted self test, which proves that keys reach the shell and
+/// that a mouse drag produces a selection, without a human in front of the
+/// window.
+struct SelfTest {
+    path: PathBuf,
+    phase: u8,
+    phase_started: Instant,
+}
+
+/// The text the self test types and then selects.
+const SELFTEST_TEXT: &str = "ST-KBD-OK";
+
+/// `MAKELPARAM` for a client coordinate.
+fn lparam(x: i32, y: i32) -> sys::LPARAM {
+    (((y & 0xffff) << 16) | (x & 0xffff)) as sys::LPARAM
 }
 
 /// `family:pixelsize=N`, the Xft-style description that the configuration uses.
@@ -467,11 +498,19 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+        | WM_MBUTTONDOWN | WM_MBUTTONUP => {
+            let app = app_ptr();
+            if !app.is_null() {
+                (*app).on_mouse(msg, wparam, lparam);
+            }
+            0
+        }
         sys::WM_MOUSEWHEEL => {
             let app = app_ptr();
             if !app.is_null() {
                 let delta = ((wparam >> 16) & 0xffff) as i16;
-                (*app).on_wheel(delta);
+                (*app).on_wheel(delta, lparam);
             }
             0
         }
@@ -877,18 +916,68 @@ impl App {
         }
     }
 
-    fn on_wheel(&mut self, delta: i16) {
-        let clicks = (delta / 120).clamp(-5, 5) as i32;
+    /// One Win32 mouse message, in the shared state machine's terms.
+    fn on_mouse(&mut self, msg: sys::UINT, wparam: sys::WPARAM, lparam: sys::LPARAM) {
+        let state = modifier_mask()
+            | match wparam as u32 {
+                0x0001 => Button1Mask,
+                0x0002 => Button2Mask,
+                0x0010 => Button3Mask,
+                _ => 0,
+            };
+        let (kind, button) = match msg {
+            WM_LBUTTONDOWN => (Kind::Press, Button1),
+            WM_LBUTTONUP => (Kind::Release, Button1),
+            WM_MBUTTONDOWN => (Kind::Press, Button2),
+            WM_MBUTTONUP => (Kind::Release, Button2),
+            WM_RBUTTONDOWN => (Kind::Press, Button3),
+            WM_RBUTTONUP => (Kind::Release, Button3),
+            _ => (Kind::Motion, 0),
+        };
+        let m = Mouse {
+            x: (lparam as i32) & 0xffff,
+            y: ((lparam as i32) >> 16) & 0xffff,
+            button,
+            state,
+            kind,
+            time: 0,
+        };
+        self.mouse(&m);
+        if kind != Kind::Press {
+            self.tfulldirt();
+            self.redraw();
+        }
+    }
+
+    /// The wheel is buttons 4 and 5 in X11 terms, so it goes through the same
+    /// press/release pair: the application gets it when it asked for mouse
+    /// reporting, otherwise it scrolls the history.
+    fn on_wheel(&mut self, delta: i16, lparam: sys::LPARAM) {
+        let clicks = (delta / 120).clamp(-5, 5);
         if clicks == 0 {
             return;
         }
-        let step = if clicks < 0 {
-            Arg::i(3)
-        } else {
-            Arg::i(-3)
+        let mut point = sys::POINT {
+            x: (lparam as i32) & 0xffff,
+            y: ((lparam as i32) >> 16) & 0xffff,
         };
+        unsafe { ScreenToClient(self.ww.hwnd, &mut point) };
+        let button = if clicks > 0 { Button4 } else { Button5 };
         for _ in 0..clicks.abs() {
-            self.kscrollup(&step);
+            let press = Mouse {
+                x: point.x,
+                y: point.y,
+                button,
+                state: modifier_mask(),
+                kind: Kind::Press,
+                time: 0,
+            };
+            self.mouse(&press);
+            let release = Mouse {
+                kind: Kind::Release,
+                ..press
+            };
+            self.mouse(&release);
         }
         self.tfulldirt();
         self.redraw();
@@ -1034,14 +1123,8 @@ impl App {
                 painted = true;
             }
 
-            if let Some(path) = self.ww.selftest.clone() {
-                if self.ww.started.elapsed() > Duration::from_millis(2000) {
-                    match self.ww.screenshot(&path) {
-                        Ok(()) => println!("selftest: wrote {}", path.display()),
-                        Err(e) => eprintln!("selftest: could not capture: {e}"),
-                    }
-                    break;
-                }
+            if self.drive_selftest() {
+                break;
             }
 
             idle();
@@ -1194,5 +1277,104 @@ impl App {
             self.ww.clipboard = Some(text.clone());
             clipboard_set(&text);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripted self test
+// ---------------------------------------------------------------------------
+
+impl App {
+    /// Drive the self test one step. Returns true when it finished.
+    ///
+    /// The script posts real window messages, so it exercises the same path a
+    /// user does: `WM_CHAR`/`WM_KEYDOWN` to the pty, the shell, the parser, the
+    /// renderer, and Win32 mouse messages into the selection state machine.
+    fn drive_selftest(&mut self) -> bool {
+        let Some(mut test) = self.ww.selftest.take() else {
+            return false;
+        };
+        let hwnd = self.ww.hwnd;
+
+        match test.phase {
+            0 => {
+                for ch in format!("echo {SELFTEST_TEXT}").chars() {
+                    unsafe { PostMessageW(hwnd, sys::WM_CHAR, ch as sys::WPARAM, 1) };
+                }
+                unsafe { PostMessageW(hwnd, sys::WM_KEYDOWN, 0x0d, 0) };
+                println!("selftest: typed 'echo {SELFTEST_TEXT}' and Return");
+                test.phase = 1;
+                test.phase_started = Instant::now();
+            }
+            1 => {
+                if let Some((row, col)) = self.find_in_buffer(SELFTEST_TEXT) {
+                    println!("selftest: the shell echoed it at row {row}, column {col}");
+                    self.drag_select(row, col, SELFTEST_TEXT.len() as i32);
+                    test.phase = 2;
+                    test.phase_started = Instant::now();
+                } else if test.phase_started.elapsed() > Duration::from_secs(30) {
+                    println!("selftest: FAIL: the typed command never came back from the shell");
+                    let _ = self.ww.screenshot(&test.path);
+                    std::process::exit(1);
+                }
+            }
+            _ => {
+                let selected = self.getsel().unwrap_or_default();
+                let text = String::from_utf8_lossy(&selected).into_owned();
+                let ok = text.contains(SELFTEST_TEXT);
+                match self.ww.screenshot(&test.path) {
+                    Ok(()) => println!("selftest: wrote {}", test.path.display()),
+                    Err(e) => println!("selftest: could not capture: {e}"),
+                }
+                println!("selftest: selection {text:?}");
+                if !ok {
+                    println!("selftest: FAIL: the mouse drag did not select the text");
+                    std::process::exit(1);
+                }
+                println!("selftest: PASS: keyboard reached the shell, mouse selected the text");
+                return true;
+            }
+        }
+
+        self.ww.selftest = Some(test);
+        false
+    }
+
+    /// Where a piece of text sits on the visible screen.
+    fn find_in_buffer(&self, needle: &str) -> Option<(i32, i32)> {
+        let needle: Vec<char> = needle.chars().collect();
+        for row in 0..self.term.row as usize {
+            let line = &self.term.line[row];
+            let text: Vec<char> = line
+                .iter()
+                .filter(|g| g.mode & ATTR_WDUMMY == 0)
+                .map(|g| char::from_u32(g.u).unwrap_or(' '))
+                .collect();
+            if text.len() < needle.len() {
+                continue;
+            }
+            for start in 0..=(text.len() - needle.len()) {
+                if text[start..start + needle.len()] == needle[..] {
+                    return Some((row as i32, start as i32));
+                }
+            }
+        }
+        None
+    }
+
+    /// Press on the first character, drag past the last one, release.
+    fn drag_select(&mut self, row: i32, col: i32, len: i32) {
+        let (cw, ch) = (self.win.cw.max(1), self.win.ch.max(1));
+        let border = config::BORDERPX;
+        let x0 = col * cw + border + 1;
+        let y0 = row * ch + border + ch / 2;
+        let x1 = (col + len) * cw + border - 1;
+        let hwnd = self.ww.hwnd;
+        unsafe {
+            PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam(x0, y0));
+            PostMessageW(hwnd, WM_MOUSEMOVE, 1, lparam(x1, y0));
+            PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam(x1, y0));
+        }
+        println!("selftest: dragged from ({x0},{y0}) to ({x1},{y0})");
     }
 }

@@ -7,6 +7,7 @@ mod boxdraw;
 mod config;
 mod graphics;
 mod keysym;
+mod mouse;
 mod opts;
 mod search;
 mod term;

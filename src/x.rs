@@ -15,10 +15,7 @@ use crate::app::Font; // disambiguate from xlib::Font
 use crate::app::*;
 use crate::boxdraw;
 use crate::config;
-use crate::config::{
-    DEFAULTATTR, DEFAULTBG, DEFAULTFG, DOUBLECLICKTIMEOUT, MAXLATENCY, MINLATENCY,
-    TRIPLECLICKTIMEOUT,
-};
+use crate::config::{DEFAULTATTR, DEFAULTBG, DEFAULTFG, MAXLATENCY, MINLATENCY};
 use crate::ffi::FcPattern;
 use crate::ffi::*; // disambiguate from xft::FcPattern
                    // Prefer our variadic declarations over x11-rs' non-variadic stubs.
@@ -27,6 +24,7 @@ use crate::ffi::{
     XNSpotLocation, XRegisterIMInstantiateCallback, XSetICValues, XSetIMValues,
     XUnregisterIMInstantiateCallback, XVaCreateNestedList,
 };
+use crate::mouse::{Kind, Mouse};
 use crate::term::utf8encode;
 
 // XEMBED messages
@@ -176,239 +174,43 @@ impl App {
 // ---------------------------------------------------------------------------
 
 impl App {
-    fn evcol_xy(&self, x: c_int) -> i32 {
-        let x = x - config::BORDERPX;
-        limit(x, 0, self.win.tw - 1) / self.win.cw
-    }
-
-    fn evrow_xy(&self, y: c_int) -> i32 {
-        let y = y - config::BORDERPX;
-        limit(y, 0, self.win.th - 1) / self.win.ch
-    }
-
-    pub fn mousesel(&mut self, ev: &XEvent, done: bool) {
-        let e = unsafe { ev.button };
-        let mut seltype = SEL_REGULAR;
-        let state = e.state & !(Button1Mask | config::FORCEMOUSEMOD);
-
-        for type_ in 1..config::SELMASKS.len() {
-            if self.match_mask(config::SELMASKS[type_], state) {
-                seltype = type_ as i32;
-                break;
-            }
-        }
-
-        let col = self.evcol_xy(e.x);
-        let row = self.evrow_xy(e.y);
-        self.selextend(col, row, seltype, done);
-        if done {
-            let s = self.getsel();
-            self.setsel(s, e.time);
-        }
-    }
-
-    pub fn mousereport(&mut self, ev: &XEvent) {
-        let e = unsafe { ev.button };
-        let x = self.evcol_xy(e.x);
-        let y = self.evrow_xy(e.y);
-        let state = e.state;
-        let etype = etype(ev);
-
-        let (btn, mut code): (i32, i32);
-
-        if etype == MotionNotify {
-            if x == self.mouse_ox && y == self.mouse_oy {
-                return;
-            }
-            if !self.win_is_set(MODE_MOUSEMOTION) && !self.win_is_set(MODE_MOUSEMANY) {
-                return;
-            }
-            if self.win_is_set(MODE_MOUSEMOTION) && self.buttons == 0 {
-                return;
-            }
-            let mut b = 1i32;
-            while b <= 11 && self.buttons & (1 << (b - 1)) == 0 {
-                b += 1;
-            }
-            btn = b; // 12 if none pressed
-            code = 32;
-        } else {
-            let b = e.button as i32;
-            if !(1..=11).contains(&b) {
-                return;
-            }
-            if etype == ButtonRelease {
-                if self.win_is_set(MODE_MOUSEX10) {
-                    return;
-                }
-                if b == 4 || b == 5 {
-                    return;
-                }
-            }
-            btn = b;
-            code = 0;
-        }
-
-        self.mouse_ox = x;
-        self.mouse_oy = y;
-
-        if (!self.win_is_set(MODE_MOUSESGR) && etype == ButtonRelease) || btn == 12 {
-            code += 3;
-        } else if btn >= 8 {
-            code += 128 + btn - 8;
-        } else if btn >= 4 {
-            code += 64 + btn - 4;
-        } else {
-            code += btn - 1;
-        }
-
-        if !self.win_is_set(MODE_MOUSEX10) {
-            code += if state & ShiftMask != 0 { 4 } else { 0 }
-                + if state & Mod1Mask != 0 { 8 } else { 0 }
-                + if state & ControlMask != 0 { 16 } else { 0 };
-        }
-
-        if self.win_is_set(MODE_MOUSESGR) {
-            let buf = format!(
-                "\x1b[<{};{};{}{}",
-                code,
-                x + 1,
-                y + 1,
-                if etype == ButtonRelease { 'm' } else { 'M' }
-            );
-            self.ttywrite(buf.as_bytes(), false);
-        } else if x < 223 && y < 223 {
-            let buf = [(32 + code) as u8, (32 + x + 1) as u8, (32 + y + 1) as u8];
-            let mut out = Vec::with_capacity(6);
-            out.extend_from_slice(b"\x1b[M");
-            out.extend_from_slice(&buf);
-            self.ttywrite(&out, false);
-        }
-    }
-
     pub fn bpress(&mut self, ev: &XEvent) {
         let e = unsafe { ev.button };
-        let btn = e.button;
-
-        if (1..=11).contains(&(btn as i32)) {
-            self.buttons |= 1 << (btn - 1);
-        }
-
-        // On the alternate screen the wheel belongs to the application:
-        // scrollback can only show the hidden main screen there.  Even the
-        // force-mouse modifier must not take the wheel away from full-screen
-        // programs (they use it to scroll their own transcript).
-        let wheel = btn == Button4 || btn == Button5;
-        let forced = e.state & config::FORCEMOUSEMOD != 0;
-        if self.win_is_set(MODE_MOUSE)
-            && (!forced || (wheel && self.is_set(MODE_ALTSCREEN)))
-        {
-            self.mousereport(ev);
-            return;
-        }
-
-        if self.mouseaction(ev, false) {
-            return;
-        }
-
-        if btn == Button1 {
-            let now = Instant::now();
-            let snap = if now.saturating_duration_since(self.xsel.tclick2).as_millis()
-                <= TRIPLECLICKTIMEOUT as u128
-            {
-                SNAP_LINE
-            } else if now.saturating_duration_since(self.xsel.tclick1).as_millis()
-                <= DOUBLECLICKTIMEOUT as u128
-            {
-                SNAP_WORD
-            } else {
-                0
-            };
-            self.xsel.tclick2 = self.xsel.tclick1;
-            self.xsel.tclick1 = now;
-
-            let col = self.evcol_xy(e.x);
-            let row = self.evrow_xy(e.y);
-            self.selstart(col, row, snap);
-        }
+        let m = Mouse {
+            x: e.x,
+            y: e.y,
+            button: e.button as u32,
+            state: e.state,
+            kind: Kind::Press,
+            time: e.time,
+        };
+        self.mouse(&m);
     }
 
     pub fn brelease(&mut self, ev: &XEvent) {
         let e = unsafe { ev.button };
-        let btn = e.button;
-
-        if (1..=11).contains(&(btn as i32)) {
-            self.buttons &= !(1 << (btn - 1));
-        }
-
-        let wheel = btn == Button4 || btn == Button5;
-        let forced = e.state & config::FORCEMOUSEMOD != 0;
-        if self.win_is_set(MODE_MOUSE)
-            && (!forced || (wheel && self.is_set(MODE_ALTSCREEN)))
-        {
-            self.mousereport(ev);
-            return;
-        }
-
-        if self.mouseaction(ev, true) {
-            return;
-        }
-        if btn == Button1 {
-            self.mousesel(ev, true);
-        }
+        let m = Mouse {
+            x: e.x,
+            y: e.y,
+            button: e.button as u32,
+            state: e.state,
+            kind: Kind::Release,
+            time: e.time,
+        };
+        self.mouse(&m);
     }
 
     pub fn bmotion(&mut self, ev: &XEvent) {
         let e = unsafe { ev.button };
-        if self.win_is_set(MODE_MOUSE) && e.state & config::FORCEMOUSEMOD == 0 {
-            self.mousereport(ev);
-            return;
-        }
-        self.mousesel(ev, false);
-    }
-
-    fn buttonmask(button: u32) -> u32 {
-        match button {
-            Button1 => Button1Mask,
-            Button2 => Button2Mask,
-            Button3 => Button3Mask,
-            Button4 => Button4Mask,
-            Button5 => Button5Mask,
-            _ => 0,
-        }
-    }
-
-    fn mouseaction(&mut self, ev: &XEvent, release: bool) -> bool {
-        let e = unsafe { ev.button };
-        let state = e.state & !Self::buttonmask(e.button);
-
-        // Ctrl+Click on a URL opens it (Ctrl-hover underlines URLs).
-        if !release
-            && e.button == Button1
-            && (self.match_mask(ControlMask, state)
-                || self.match_mask(ControlMask, state & !config::FORCEMOUSEMOD))
-        {
-            let row = self.evrow_xy(e.y);
-            let col = self.evcol_xy(e.x);
-            self.followurl(row, col);
-            return true;
-        }
-
-        let altscreen = self.is_set(MODE_ALTSCREEN);
-        for ms in config::MSHORTCUTS {
-            if ms.release == release
-                && ms.button == e.button
-                && (ms.altscrn == 0
-                    || (ms.altscrn > 0 && altscreen)
-                    || (ms.altscrn < 0 && !altscreen))
-                && (self.match_mask(ms.mask, state)
-                    || self.match_mask(ms.mask, state & !config::FORCEMOUSEMOD))
-            {
-                (ms.func)(self, &ms.arg);
-                return true;
-            }
-        }
-        false
+        let m = Mouse {
+            x: e.x,
+            y: e.y,
+            button: e.button as u32,
+            state: e.state,
+            kind: Kind::Motion,
+            time: e.time,
+        };
+        self.mouse(&m);
     }
 
     pub fn propnotify(&mut self, ev: &XEvent) {
@@ -1598,8 +1400,7 @@ impl App {
             XMapWindow(self.xw.dpy, self.xw.win);
             XSync(self.xw.dpy, False);
 
-            self.xsel.tclick1 = Instant::now();
-            self.xsel.tclick2 = Instant::now();
+            self.clicks = crate::app::ClickClock::default();
             self.xsel.primary = None;
             self.xsel.clipboard = None;
             self.xsel.xtarget = XInternAtom(self.xw.dpy, c"UTF8_STRING".as_ptr(), False);
