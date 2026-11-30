@@ -511,13 +511,16 @@ fn spawn_child(hpcon: HPCON, command_line: &str) -> io::Result<(OwnedHandle, u32
     let list = storage.as_mut_ptr() as *mut c_void;
     cvt(unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) })?;
 
-    let mut hpcon_copy = hpcon;
+    // Handle-valued attribute, like PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the
+    // value is the HPCON itself, not a pointer to it. Passing a pointer makes
+    // CreateProcessW succeed with a child that is not attached to any console,
+    // which then exits immediately without producing output.
     let updated = cvt(unsafe {
         UpdateProcThreadAttribute(
             list,
             0,
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            &mut hpcon_copy as *mut HPCON as *mut c_void,
+            hpcon as *mut c_void,
             std::mem::size_of::<HPCON>(),
             ptr::null_mut(),
             ptr::null_mut(),
