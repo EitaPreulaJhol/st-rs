@@ -634,7 +634,16 @@ impl App {
 
         // `x.rs` starts the shell from its `xinit` as well: the pty needs the
         // geometry and the caller's option handling, not the window.
-        let cmd = config::SHELL.to_string();
+        // `config::SHELL` defaults to a POSIX path, which means nothing here;
+        // the console shell is %COMSPEC% unless the configuration names a
+        // Windows program.
+        let configured = config::SHELL;
+        let cmd = if configured.is_empty() || configured.starts_with('/') {
+            std::env::var("COMSPEC")
+                .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string())
+        } else {
+            configured.to_string()
+        };
         let args = if self.opts.cmd.is_empty() {
             None
         } else {
