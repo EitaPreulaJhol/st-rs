@@ -3388,6 +3388,14 @@ impl App {
             self.tcursor(CursorMovement::Load);
         }
         self.term.c = c;
+
+        // `App::xresize` replaces the offscreen pixmap on every resize, so the
+        // pixels of rows that were not cleared above are gone even though
+        // their cell contents did not change.  Without this, cells the client
+        // does not rewrite keep whatever the fresh pixmap was initialised
+        // with and get blitted to the screen forever (the C original calls
+        // `tfulldirtys()` here for the same reason).
+        self.tfulldirt();
     }
 
     /// Keep the tab stop pattern after a width change: new columns continue
@@ -3582,11 +3590,15 @@ impl App {
         self.retab(oldcol, new_col);
 
         // The hidden alternate buffer is clipped as before: it is not part
-        // of the scrollback and switching back to it resets it anyway.
+        // of the scrollback.  Entering it (`?1049h`) does not clear it, and
+        // full-screen programs only write the cells they need, so the cells
+        // this adds must be real blanks: `Glyph::default()` has fg = bg = 0,
+        // which shows up as a block of palette colour 0 to the right of and
+        // below the area the alternate screen had before the resize.
         self.term.alt.truncate(new_row);
         self.term.alt.resize_with(new_row, Vec::new);
         for line in self.term.alt.iter_mut() {
-            line.resize(new_col, Glyph::default());
+            line.resize(new_col, blank);
         }
 
         self.tsetscroll(0, row - 1);
@@ -4109,6 +4121,39 @@ mod tests {
     }
 
     #[test]
+    fn tresize_marks_all_lines_dirty() {
+        // The offscreen pixmap is recreated on resize, so every row must be
+        // repainted even if its cell contents did not change; otherwise cells
+        // the client never rewrites keep the fresh pixmap's undefined
+        // contents and blit garbage to the screen (seen as a grey block).
+        for altscreen in [false, true] {
+            let mut app = new_app(10, 3);
+            feed(&mut app, b"text");
+            if altscreen {
+                feed(&mut app, b"\x1b[?1049h");
+                feed(&mut app, b"alt");
+            }
+            // Simulate a consumed frame: nothing dirty.
+            app.term.dirty.iter_mut().for_each(|d| *d = false);
+
+            app.tresize(12, 5);
+            assert!(app.term.dirty.iter().all(|d| *d), "grow");
+
+            app.term.dirty.iter_mut().for_each(|d| *d = false);
+            app.tresize(12, 3);
+            assert!(app.term.dirty.iter().all(|d| *d), "shrink");
+
+            app.term.dirty.iter_mut().for_each(|d| *d = false);
+            app.tresize(9, 3);
+            assert!(app.term.dirty.iter().all(|d| *d), "narrower");
+
+            app.term.dirty.iter_mut().for_each(|d| *d = false);
+            app.tresize(10, 3);
+            assert!(app.term.dirty.iter().all(|d| *d), "same size");
+        }
+    }
+
+    #[test]
     fn alt_screen() {
         let mut app = new_app(20, 5);
         feed(&mut app, b"main");
@@ -4409,6 +4454,23 @@ mod tests {
 
         feed(&mut app, b"\x1b[?1049l");
         assert_eq!(cell(&app, 0, 0).u, 'm' as Rune);
+    }
+
+    #[test]
+    fn alt_screen_grown_on_main_screen_is_blank() {
+        // Widening the window while the main screen is shown reflows it and
+        // grows the hidden alternate buffer.  Programs that enter the
+        // alternate screen and only draw what they need (filebrowser) leave
+        // the new cells as they are, so they must be default-coloured blanks.
+        let mut app = new_app(10, 3);
+        app.tresize(14, 5);
+        feed(&mut app, b"\x1b[?1049h");
+        for y in 0..5 {
+            for x in 0..14 {
+                let g = cell(&app, x, y);
+                assert_eq!((g.u, g.fg, g.bg), (b' ' as Rune, DEFAULTFG, DEFAULTBG), "({x},{y})");
+            }
+        }
     }
 
     #[test]
