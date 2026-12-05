@@ -14,7 +14,7 @@ pub const XK_NO_MOD: u32 = 0;
 pub const XK_SWITCH_MOD: u32 = (1 << 13) | (1 << 14);
 
 /// Font used for the terminal.
-pub const FONT: &str = "Iosevka:pixelsize=22:antialias=true:autohint=true";
+pub const FONT: &str = "Iosevka:pixelsize=20:antialias=true:autohint=true";
 
 /// Optional custom fonts for the bold, italic and bold-italic attributes.
 ///
